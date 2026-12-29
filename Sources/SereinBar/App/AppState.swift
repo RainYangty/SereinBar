@@ -20,6 +20,7 @@ public final class AppState: ObservableObject {
     // MARK: Defaults keys
 
     private enum DefaultsKey {
+        static let hasCompletedOnboarding = "SereinBar.hasCompletedOnboarding"
         static let notificationsEnabled = "SereinBar.notificationsEnabled"
         static let autoUpdateEnabled = "SereinBar.autoUpdateEnabled"
         static let sectorColors = "SereinBar.sectorColors"
@@ -34,11 +35,12 @@ public final class AppState: ObservableObject {
     private var allocator = ActiveSlotAllocator()
     @Published public private(set) var displayedRingAgents: [AgentStatusItem] = []
 
-    /// Persisted in `UserDefaults.standard`.
+    @Published public private(set) var hasCompletedOnboarding: Bool
+
     @Published public var notificationsEnabled: Bool {
         didSet {
             guard notificationsEnabled != oldValue else { return }
-            UserDefaults.standard.set(notificationsEnabled, forKey: DefaultsKey.notificationsEnabled)
+            userDefaults.set(notificationsEnabled, forKey: DefaultsKey.notificationsEnabled)
         }
     }
     @Published public private(set) var notificationPermission: NotificationPermissionStatus = .notDetermined
@@ -55,7 +57,7 @@ public final class AppState: ObservableObject {
     @Published public var hookPort: UInt16 = 47321
     @Published public var lastError: String?
     @Published public var autoUpdateEnabled: Bool {
-        didSet { UserDefaults.standard.set(autoUpdateEnabled, forKey: DefaultsKey.autoUpdateEnabled) }
+        didSet { userDefaults.set(autoUpdateEnabled, forKey: DefaultsKey.autoUpdateEnabled) }
     }
     @Published public private(set) var launchAtLoginEnabled: Bool = false
     @Published public private(set) var launchAtLoginError: String?
@@ -69,6 +71,7 @@ public final class AppState: ObservableObject {
     @Published public private(set) var hookActionIsError: Bool = false
     @Published public private(set) var dispatchProfiles: [DispatchAgentProfile] = []
     @Published public private(set) var mcpStatuses: [MCPDispatchTarget: MCPTargetStatus] = [:]
+    @Published public private(set) var hasRemovableSkills = false
 
     public var detectedMCPTargets: [MCPDispatchTarget] {
         MCPDispatchTarget.allCases.filter { mcpStatuses[$0]?.detected == true }
@@ -89,7 +92,7 @@ public final class AppState: ObservableObject {
     @Published public var customSectorColors: [AgentKind: String] {
         didSet {
             let colors = Dictionary(uniqueKeysWithValues: customSectorColors.map { ($0.key.rawValue, $0.value) })
-            UserDefaults.standard.set(colors, forKey: DefaultsKey.sectorColors)
+            userDefaults.set(colors, forKey: DefaultsKey.sectorColors)
         }
     }
 
@@ -111,6 +114,7 @@ public final class AppState: ObservableObject {
 
     // MARK: Dependencies
 
+    private let userDefaults: UserDefaults
     private let hookServer: any HookServerProtocol
     private let merger: any StatusMerging
     private let updater: any ReleaseUpdating
@@ -143,9 +147,11 @@ public final class AppState: ObservableObject {
         hookHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         hookApplicationsDirectory: URL = HookInstaller.defaultApplicationsDirectory,
         hookExecutableSearchPaths: [String]? = nil,
-        dispatcher: (any AgentDispatching)? = nil
+        dispatcher: (any AgentDispatching)? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
-        let defaults = UserDefaults.standard
+        self.userDefaults = userDefaults
+        self.hasCompletedOnboarding = userDefaults.bool(forKey: DefaultsKey.hasCompletedOnboarding)
         self.updater = updater
         self.launchAtLoginManager = launchAtLoginManager
         self.notificationManager = notificationManager
@@ -154,9 +160,9 @@ public final class AppState: ObservableObject {
         self.hookApplicationsDirectory = hookApplicationsDirectory
         self.hookExecutableSearchPaths = hookExecutableSearchPaths
             ?? HookInstaller.defaultExecutableSearchPaths(homeDirectory: hookHomeDirectory)
-        self.autoUpdateEnabled = defaults.object(forKey: DefaultsKey.autoUpdateEnabled) as? Bool ?? true
-        self.notificationsEnabled = defaults.object(forKey: DefaultsKey.notificationsEnabled) as? Bool ?? true
-        let saved = defaults.dictionary(forKey: DefaultsKey.sectorColors) as? [String: String] ?? [:]
+        self.autoUpdateEnabled = userDefaults.object(forKey: DefaultsKey.autoUpdateEnabled) as? Bool ?? true
+        self.notificationsEnabled = userDefaults.object(forKey: DefaultsKey.notificationsEnabled) as? Bool ?? true
+        let saved = userDefaults.dictionary(forKey: DefaultsKey.sectorColors) as? [String: String] ?? [:]
         self.customSectorColors = Dictionary(uniqueKeysWithValues: saved.compactMap { key, value in
             AgentKind(rawValue: key).map { ($0, value) }
         })
@@ -171,7 +177,21 @@ public final class AppState: ObservableObject {
         refreshDispatchState()
     }
 
+    public func completeOnboarding() {
+        hasCompletedOnboarding = true
+        userDefaults.set(true, forKey: DefaultsKey.hasCompletedOnboarding)
+    }
+
+    public func resetOnboarding() {
+        hasCompletedOnboarding = false
+        userDefaults.set(false, forKey: DefaultsKey.hasCompletedOnboarding)
+    }
+
     // MARK: Launch at login
+
+    public func refreshLaunchAtLogin() {
+        launchAtLoginEnabled = launchAtLoginManager.isEnabled
+    }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
         do {
@@ -308,7 +328,7 @@ public final class AppState: ObservableObject {
     }
 
     public func installMCP(for target: MCPDispatchTarget) {
-        performMCPAction("已导入 \(target.displayName) MCP 调度配置，重启会话后生效") {
+        performMCPAction("已导入 \(target.displayName) MCP 与 Skill，重启会话后生效") {
             try HookInstaller.installMCP(target: target, port: hookPort, homeDirectory: hookHomeDirectory,
                                          executableSearchPaths: hookExecutableSearchPaths)
         }
@@ -320,19 +340,98 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func toggleMCP(for target: MCPDispatchTarget) {
+        if mcpStatuses[target]?.installed == true {
+            uninstallMCP(for: target)
+        } else {
+            installMCP(for: target)
+        }
+    }
+
     public func installAllMCP() {
         let detected = HookInstaller.detectedMCPTargets(homeDirectory: hookHomeDirectory,
             applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
         guard !detected.isEmpty else {
             refreshDispatchState()
+            refreshHookStatuses()
             setDispatchActionMessage("未检测到可导入 MCP 调度的本地 Agent", isError: true)
             return
         }
-        performMCPAction("已一键导入 \(detected.count) 个 Agent 的 MCP 调度配置") {
+        performMCPAction("已一键导入 \(detected.count) 个 Agent 的 MCP 与 Skill") {
             for target in detected {
                 try HookInstaller.installMCP(target: target, port: hookPort, homeDirectory: hookHomeDirectory,
                                              executableSearchPaths: hookExecutableSearchPaths)
             }
+        }
+    }
+
+    public func uninstallAllMCP() {
+        let statuses = HookInstaller.allMCPStatuses(homeDirectory: hookHomeDirectory,
+            applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
+        let installed = statuses.values.filter { $0.detected && $0.installed }
+        guard !installed.isEmpty else {
+            refreshDispatchState()
+            setDispatchActionMessage("未检测到可移除 MCP 调度的本地 Agent", isError: true)
+            return
+        }
+        performMCPAction("已移除已检测 Agent 的 MCP 调度配置") {
+            for status in installed {
+                try HookInstaller.uninstallMCP(target: status.target, homeDirectory: hookHomeDirectory)
+            }
+        }
+    }
+
+    public func installSkill(for target: MCPDispatchTarget) {
+        performMCPAction("已导入 \(target.displayName) 调度 Skill") {
+            try HookInstaller.installSkill(target: target, homeDirectory: hookHomeDirectory)
+        }
+    }
+
+    public func uninstallSkill(for target: MCPDispatchTarget) {
+        performMCPAction("已移除 \(target.displayName) 调度 Skill") {
+            try HookInstaller.uninstallSkill(target: target, homeDirectory: hookHomeDirectory)
+        }
+    }
+
+    func isPluginOnlySkill(for target: MCPDispatchTarget) -> Bool {
+        target == .antigravity && mcpStatuses[target]?.skillInstalled == true &&
+            !FileManager.default.fileExists(atPath: hookHomeDirectory.appendingPathComponent(target.skillRelativePath).path)
+    }
+
+    public func toggleSkill(for target: MCPDispatchTarget) {
+        if mcpStatuses[target]?.skillInstalled != true {
+            installSkill(for: target)
+        } else if isPluginOnlySkill(for: target) {
+            performMCPAction("Antigravity 调度 Skill 随插件内置，已同步最新") {
+                try HookInstaller.installSkill(target: .antigravity, homeDirectory: hookHomeDirectory)
+            }
+        } else {
+            uninstallSkill(for: target)
+        }
+    }
+
+    public func installAllSkills() {
+        performSkillAction(message: { "已导入 \($0) 个 Agent 的调度 Skill" }) { target in
+            try HookInstaller.installSkill(target: target, homeDirectory: hookHomeDirectory)
+        }
+    }
+
+    public func uninstallAllSkills() {
+        performSkillAction(message: { _ in "已移除独立安装的调度 Skill" }) { target in
+            try HookInstaller.uninstallSkill(target: target, homeDirectory: hookHomeDirectory)
+        }
+    }
+
+    private func performSkillAction(message: (Int) -> String, action: (MCPDispatchTarget) throws -> Void) {
+        let detected = HookInstaller.detectedMCPTargets(homeDirectory: hookHomeDirectory,
+            applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
+        guard !detected.isEmpty else {
+            refreshDispatchState()
+            setDispatchActionMessage("未检测到可导入调度 Skill 的本地 Agent", isError: true)
+            return
+        }
+        performMCPAction(message(detected.count)) {
+            try detected.forEach(action)
         }
     }
 
@@ -350,6 +449,9 @@ public final class AppState: ObservableObject {
     public func refreshDispatchState() {
         mcpStatuses = HookInstaller.allMCPStatuses(homeDirectory: hookHomeDirectory,
             applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
+        hasRemovableSkills = detectedMCPTargets.contains { target in
+            mcpStatuses[target]?.skillInstalled == true && !isPluginOnlySkill(for: target)
+        }
         dispatchCLIInstalled = HookInstaller.isDispatchCLIInstalled(homeDirectory: hookHomeDirectory)
         Task { dispatchProfiles = await dispatcher.availableAgents() }
     }
@@ -374,6 +476,20 @@ public final class AppState: ObservableObject {
             setDispatchActionMessage("安装失败：\(error.localizedDescription)", isError: true)
         }
         refreshDispatchState()
+    }
+
+    public func installAllDispatchBundle() {
+        installDispatchTools()
+        guard !dispatchActionIsError else {
+            refreshHookStatuses()
+            return
+        }
+        installAllMCP()
+        if dispatchActionIsError {
+            setDispatchActionMessage("已安装 CLI，\(dispatchActionMessage ?? "MCP 与 Skill 配置失败")", isError: true)
+        } else {
+            setDispatchActionMessage("已一键配置 CLI、MCP 与调度 Skill，重启会话后生效", isError: false)
+        }
     }
 
     private func setDispatchActionMessage(_ message: String, isError: Bool) {

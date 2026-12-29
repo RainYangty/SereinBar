@@ -124,27 +124,35 @@ serein-dispatch cancel <task-id>
 调度路由只接受本机客户端 —— 任何 `Origin` 请求头或非回环的 `Host` 都会返回 403；未知或未安装的
 Agent 返回 404，被禁用的 Agent 返回 403，空提示词、不存在的目录或超出 `0…2` 的深度返回 400。
 
-### 一键 MCP 调度自动导入（10 个目标）
+### 一键 MCP 与 Skill 调度自动导入（10 个目标）
 
-设置中的 **Agent 转发调度** 卡片可为最多 **10 个本地检测到的目标**导入、更新或移除
-`serein-bar-dispatch` MCP 服务，并在标题旁显示 `MCP 已接入/已检测` 形式的 `n/m` 徽标：
+设置中的 **Agent 转发调度** 卡片将 **Agent**、**MCP**、**Skill** 收敛为三条支持鼠标滚轮直接横向滑动的单行胶囊条，
+可为最多 **10 个本地检测到的目标**按需逐个切换或批量导入 `serein-bar-dispatch` MCP 服务与
+`serein-dispatch/SKILL.md`，并在标题旁显示 `MCP 已接入/已检测` 形式的 `n/m` 徽标：
 
-| # | Agent | MCP 配置 |
-|---|---|---|
-| 1 | **Antigravity** | `~/.gemini/config/plugins/serein-bar/mcp_config.json`（附 `skills/serein-dispatch/SKILL.md` 与两个调度脚本） |
-| 2 | **Claude Code** | `~/.claude.json` |
-| 3 | **Codex** | `~/.codex/config.toml`（受管理的 `[mcp_servers.serein-bar-dispatch]` 代码块） |
-| 4 | **OpenCode** | `~/.config/opencode/opencode.json`（`mcp` 键，本地命令数组） |
-| 5 | **Gemini CLI** | `~/.gemini/settings.json` |
-| 6 | **Cursor** | `~/.cursor/mcp.json` |
-| 7 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
-| 8 | **GitHub Copilot CLI** | `~/.copilot/mcp-config.json` |
-| 9 | **Qwen Code** | `~/.qwen/settings.json` |
-| 10 | **Droid** | `~/.factory/mcp.json` |
+| # | Agent | MCP 配置 | Skill 路径 |
+|---|---|---|---|
+| 1 | **Antigravity** | `~/.gemini/config/plugins/serein-bar/mcp_config.json` | 随插件内置（`skills/serein-dispatch/SKILL.md`） |
+| 2 | **Claude Code** | `~/.claude.json` | `~/.claude/skills/serein-dispatch/SKILL.md` |
+| 3 | **Codex** | `~/.codex/config.toml`（受管理的 `[mcp_servers.serein-bar-dispatch]` 代码块） | `~/.codex/skills/serein-dispatch/SKILL.md` |
+| 4 | **OpenCode** | `~/.config/opencode/opencode.json`（`mcp` 键，本地命令数组） | `~/.config/opencode/skills/serein-dispatch/SKILL.md` |
+| 5 | **Gemini CLI** | `~/.gemini/settings.json` | `~/.gemini/skills/serein-dispatch/SKILL.md` |
+| 6 | **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/serein-dispatch/SKILL.md` |
+| 7 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf/skills/serein-dispatch/SKILL.md` |
+| 8 | **GitHub Copilot CLI** | `~/.copilot/mcp-config.json` | `~/.copilot/skills/serein-dispatch/SKILL.md` |
+| 9 | **Qwen Code** | `~/.qwen/settings.json` | `~/.qwen/skills/serein-dispatch/SKILL.md` |
+| 10 | **Droid** | `~/.factory/mcp.json` | `~/.factory/skills/serein-dispatch/SKILL.md` |
 
-所有写入都会合并、保持幂等：同级的其他 MCP 服务与无关的用户设置会被完整保留，**更新** 只替换
-SereinBar 自己的条目，`×` 按钮只移除该条目。同一张卡片还提供 **安装 CLI / 更新 CLI** 以及
-**复制 MCP 配置**（可直接粘贴到任意其他 MCP 客户端的服务端片段）。
+所有写入都会合并、保持幂等：同级的其他 MCP 服务、其他已有 Skill 与无关的用户设置都会被完整保留。
+导入 MCP 时会自动同步对应客户端的 `serein-dispatch` Skill；你也可以在三条滚动胶囊里按需逐个启停 Agent 白名单、
+导入或移除 MCP 与 Skill（已接入的 MCP 胶囊支持右键单独更新/移除），或使用 **全部导入 / 全部更新 / 移除全部**。
+同一张卡片还提供 **安装 CLI / 更新 CLI** 以及 **复制 MCP 配置**。
+
+### 初次打开交互式引导
+
+首次启动 SereinBar 时会自动弹出 4 步液态玻璃引导窗，内含可点击交互的状态环与父子任务树演示，
+并可直接完成 Hook / 插件接入、Agent 转发调度（MCP + Skill + CLI）、桌面通知、开机自启动与自动更新配置。
+引导仅首次自动弹出一次，后续可随时从菜单栏右键 **「使用引导…」** 或 **设置 →「使用引导」** 重新打开。
 
 ## 可读的任务标题
 
@@ -282,8 +290,9 @@ Sources/SereinBar/
 │   └── AgentDispatcher.swift   本地 Agent 转发调度中心：CLI 目录、逐 Agent 启用列表、深度保护、
 │                               超时、取消、实时输出尾部、父子环境注入
 ├── UI/
-│   ├── MenuBarController.swift   NSStatusItem 实时环形指示器、弹出式控制台、右键菜单
+│   ├── MenuBarController.swift   NSStatusItem 实时环形指示器、弹出式控制台、右键菜单、初次引导入口
 │   ├── DashboardView.swift       代理控制台、子代理树 + 可折叠的设置 / 导入 / 更新卡片
+│   ├── OnboardingView.swift      4 步液态玻璃初次打开交互演示与一站式配置引导窗
 │   └── VisualEffects.swift       玻璃特效、品牌图标、格式化工具
 └── Updates/
     └── ReleaseUpdater.swift      GitHub Releases 更新程序：语义化版本、SHA-256 与代码签名校验

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import XCTest
 @testable import SereinBar
@@ -54,6 +55,128 @@ private struct FamilyFixture: View {
 }
 
 final class ConsoleGlassTests: XCTestCase {
+    private func descendants(of view: NSView) -> [NSView] {
+        view.subviews + view.subviews.flatMap { descendants(of: $0) }
+    }
+
+    @MainActor
+    private func makeExpandedDispatchState() async throws -> (AppState, URL) {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: home.appendingPathComponent(".antigravity"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: home.appendingPathComponent(".codeium/windsurf"), withIntermediateDirectories: true)
+        for binary in ["claude", "codex", "opencode", "gemini", "cursor-agent", "copilot", "qwen", "droid", "dsh", "goose"] {
+            let file = home.appendingPathComponent(binary)
+            try Data("#!/bin/sh\n".utf8).write(to: file)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        let state = AppState(enableBackgroundUpdateCheck: false, hookHomeDirectory: home,
+                             hookApplicationsDirectory: home, hookExecutableSearchPaths: [home.path])
+        for _ in 0..<100 where state.dispatchProfiles.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return (state, home)
+    }
+
+    func testHorizontalWheelOffsetTranslation() {
+        XCTAssertEqual(
+            horizontalScrollWheelOffset(currentOriginX: 10, maxOffset: 100, scrollingDeltaX: 0,
+                                        scrollingDeltaY: -1, hasPreciseScrollingDeltas: false),
+            24
+        )
+        XCTAssertEqual(
+            horizontalScrollWheelOffset(currentOriginX: 10, maxOffset: 100, scrollingDeltaX: 0,
+                                        scrollingDeltaY: -3.5, hasPreciseScrollingDeltas: true),
+            13.5
+        )
+        XCTAssertEqual(
+            horizontalScrollWheelOffset(currentOriginX: 2, maxOffset: 100, scrollingDeltaX: 0,
+                                        scrollingDeltaY: 1, hasPreciseScrollingDeltas: false),
+            0
+        )
+        XCTAssertEqual(
+            horizontalScrollWheelOffset(currentOriginX: 95, maxOffset: 100, scrollingDeltaX: 0,
+                                        scrollingDeltaY: -2, hasPreciseScrollingDeltas: false),
+            100
+        )
+        XCTAssertNil(
+            horizontalScrollWheelOffset(currentOriginX: 10, maxOffset: 100, scrollingDeltaX: 2,
+                                        scrollingDeltaY: 1, hasPreciseScrollingDeltas: true)
+        )
+        XCTAssertNil(
+            horizontalScrollWheelOffset(currentOriginX: 10, maxOffset: 0.5, scrollingDeltaX: 0,
+                                        scrollingDeltaY: -1, hasPreciseScrollingDeltas: false)
+        )
+    }
+
+    @MainActor
+    func testMountedDispatchChipScrollViewsTranslateVerticalWheel() async throws {
+        let (state, home) = try await makeExpandedDispatchState()
+        defer { try? FileManager.default.removeItem(at: home) }
+        XCTAssertEqual(state.dispatchProfiles.filter(\.installed).count, 10)
+        XCTAssertEqual(state.detectedMCPTargets.count, 10)
+
+        let host = NSHostingView(rootView: DashboardView(
+            appState: state,
+            initialMode: .settings,
+            dispatchSettingsExpanded: true
+        ))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 332, height: 500),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        host.frame = window.contentView?.bounds ?? .zero
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        window.display()
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.fittingSize.width, 332)
+        let scrollViews = descendants(of: host).compactMap { $0 as? NSScrollView }
+        let overflowing = scrollViews.filter { scrollView in
+            guard let documentView = scrollView.documentView else { return false }
+            return documentView.frame.width - scrollView.contentView.bounds.width > 0.5
+        }
+        XCTAssertEqual(overflowing.count, 3)
+
+        let bridges = descendants(of: host).compactMap { $0 as? HorizontalWheelScrollView }
+        XCTAssertEqual(bridges.count, 3)
+        XCTAssertEqual(bridges.compactMap(\.enclosingScrollView).count, 3)
+        let strip = try XCTUnwrap(overflowing.first)
+        let bridge = try XCTUnwrap(bridges.first { $0.enclosingScrollView === strip })
+        let point = strip.convert(
+            NSPoint(x: strip.bounds.midX, y: strip.bounds.midY),
+            to: nil
+        )
+        let initialX = strip.contentView.bounds.origin.x
+        XCTAssertTrue(bridge.handleScrollWheel(
+            eventWindow: window,
+            locationInWindow: point,
+            modifierFlags: [],
+            scrollingDeltaX: 0,
+            scrollingDeltaY: -1,
+            hasPreciseScrollingDeltas: false,
+            phase: []
+        ))
+        let advancedX = strip.contentView.bounds.origin.x
+        XCTAssertGreaterThan(advancedX, initialX)
+        XCTAssertEqual(host.fittingSize.width, 332)
+
+        XCTAssertTrue(bridge.handleScrollWheel(
+            eventWindow: window,
+            locationInWindow: point,
+            modifierFlags: [],
+            scrollingDeltaX: 0,
+            scrollingDeltaY: 1,
+            hasPreciseScrollingDeltas: true,
+            phase: []
+        ))
+        XCTAssertLessThan(strip.contentView.bounds.origin.x, advancedX)
+    }
+
     @MainActor
     func testCollapsedSettingsWithLocalAgents() async throws {
         let manager = FileManager.default
@@ -77,6 +200,49 @@ final class ConsoleGlassTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(host.fittingSize.width, 332)
         XCTAssertLessThan(host.fittingSize.height, 520)
+    }
+
+    @MainActor
+    func testExpandedDispatchSettingsStayCompactAcrossImportStates() async throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: home) }
+        for directory in [".antigravity", ".codeium/windsurf"] {
+            try manager.createDirectory(at: home.appendingPathComponent(directory), withIntermediateDirectories: true)
+        }
+        for binary in ["claude", "codex", "opencode", "gemini", "cursor-agent", "copilot", "qwen", "droid", "dsh", "goose"] {
+            let file = home.appendingPathComponent(binary)
+            try Data("#!/bin/sh\n".utf8).write(to: file)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        let state = AppState(enableBackgroundUpdateCheck: false, hookHomeDirectory: home,
+                             hookApplicationsDirectory: home, hookExecutableSearchPaths: [home.path])
+        for _ in 0..<100 where state.dispatchProfiles.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(state.dispatchProfiles.filter(\.installed).count, 10)
+        XCTAssertEqual(state.detectedMCPTargets.count, 10)
+        func settingsSize(expanded: Bool) -> CGSize {
+            let host = NSHostingView(rootView: DashboardView(appState: state, initialMode: .settings,
+                                                             dispatchSettingsExpanded: expanded))
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize
+        }
+        let collapsed = settingsSize(expanded: false)
+        let before = settingsSize(expanded: true)
+        XCTAssertEqual(before.width, 332)
+        XCTAssertGreaterThan(before.height - collapsed.height, 3 * 26)
+        XCTAssertLessThanOrEqual(before.height - collapsed.height, 160)
+        try HookInstaller.installAllSkills(homeDirectory: home, applicationsDirectory: home, executableSearchPaths: [home.path])
+        state.refreshDispatchState()
+        XCTAssertTrue(state.hasRemovableSkills)
+        XCTAssertEqual(settingsSize(expanded: true), before)
+
+        try HookInstaller.installAllMCP(homeDirectory: home, applicationsDirectory: home, executableSearchPaths: [home.path])
+        state.refreshDispatchState()
+        XCTAssertEqual(state.mcpStatuses.values.filter(\.installed).count, 10)
+        XCTAssertEqual(state.mcpStatuses.values.filter(\.skillInstalled).count, 10)
+        XCTAssertEqual(settingsSize(expanded: true), before)
     }
 
     @MainActor

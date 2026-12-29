@@ -97,6 +97,8 @@ public final class MenuBarController: NSObject {
     private let appState: AppState
     private let statusItem: NSStatusItem
     private let panel: ConsolePanel
+    private var onboardingController: OnboardingWindowController?
+    private var pendingConsoleOpen: Task<Void, Never>?
 
     private var cancellables = Set<AnyCancellable>()
     private var globalMouseMonitor: Any?
@@ -156,9 +158,11 @@ public final class MenuBarController: NSObject {
         panel.isExcludedFromWindowsMenu = true
         panel.appearance = nil
 
-        let root = DashboardView(appState: appState) { [weak self] height in
-            self?.handleContentHeight(height)
-        }
+        let root = DashboardView(
+            appState: appState,
+            onHeightChange: { [weak self] height in self?.handleContentHeight(height) },
+            onShowOnboarding: { [weak self] in self?.showOnboarding(force: true) }
+        )
         let view = ConsoleHostingView(rootView: root)
         view.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: 420)
         view.sizingOptions = []
@@ -250,6 +254,24 @@ public final class MenuBarController: NSObject {
         } else if isConsoleVisible || !reopenGuard.consumeClick() {
             togglePopover()
         }
+    }
+
+    public func showOnboarding(force: Bool = false) {
+        guard force || !appState.hasCompletedOnboarding else { return }
+        pendingConsoleOpen?.cancel()
+        closePopover()
+        if onboardingController == nil {
+            onboardingController = OnboardingWindowController(appState: appState) { [weak self] openConsole in
+                self?.onboardingController = nil
+                guard openConsole else { return }
+                self?.pendingConsoleOpen = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, let self, !self.isPopoverShown else { return }
+                    self.showPopover()
+                }
+            }
+        }
+        onboardingController?.show()
     }
 
     // MARK: Console presentation
@@ -436,7 +458,9 @@ public final class MenuBarController: NSObject {
 
         if localKeyMonitor == nil {
             localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard event.keyCode == 53 else { return event }
+                guard event.keyCode == 53, MainActor.assumeIsolated({ event.window === self?.panel }) else {
+                    return event
+                }
                 Task { @MainActor [weak self] in
                     self?.closePopover()
                 }
@@ -472,6 +496,7 @@ public final class MenuBarController: NSObject {
         let refresh = NSMenuItem(title: "Refresh Now", action: #selector(menuRefresh), keyEquivalent: "r")
         refresh.target = self
         menu.addItem(refresh)
+        menu.addItem(withTitle: "使用引导…", action: #selector(menuOnboarding), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Reset Ring Colors", action: #selector(menuResetColors), keyEquivalent: "").target = self
 
         menu.addItem(.separator())
@@ -485,6 +510,10 @@ public final class MenuBarController: NSObject {
             at: NSPoint(x: 0, y: button.bounds.height + 4),
             in: button
         )
+    }
+
+    @objc private func menuOnboarding() {
+        showOnboarding(force: true)
     }
 
     @objc private func menuResetColors() {
@@ -501,6 +530,9 @@ public final class MenuBarController: NSObject {
 
     /// Cleans up monitors and the status item. Call before releasing the controller.
     public func invalidate() {
+        pendingConsoleOpen?.cancel()
+        onboardingController?.close()
+        onboardingController = nil
         removeMonitors()
         ringAnimationTimer?.invalidate()
         ringAnimationTimer = nil

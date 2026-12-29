@@ -47,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         menuBarController = menuBar
 
         state.startMonitoring()
+        DispatchQueue.main.async { [weak menuBar] in
+            menuBar?.showOnboarding(force: false)
+        }
     }
 
     nonisolated func userNotificationCenter(

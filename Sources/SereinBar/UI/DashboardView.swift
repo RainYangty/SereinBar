@@ -10,6 +10,136 @@
 import AppKit
 import SwiftUI
 
+func horizontalScrollWheelOffset(
+    currentOriginX: CGFloat,
+    maxOffset: CGFloat,
+    scrollingDeltaX: CGFloat,
+    scrollingDeltaY: CGFloat,
+    hasPreciseScrollingDeltas: Bool
+) -> CGFloat? {
+    guard maxOffset > 0.5,
+          abs(scrollingDeltaY) > abs(scrollingDeltaX),
+          abs(scrollingDeltaY) > 0.01 else {
+        return nil
+    }
+
+    let scale: CGFloat = hasPreciseScrollingDeltas ? 1 : 14
+    let delta = -scrollingDeltaY * scale
+    return min(max(0, currentOriginX + delta), maxOffset)
+}
+
+struct HorizontalWheelScrollBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> HorizontalWheelScrollView {
+        HorizontalWheelScrollView()
+    }
+
+    func updateNSView(_ nsView: HorizontalWheelScrollView, context: Context) {}
+}
+
+final class HorizontalWheelScrollView: NSView {
+    private weak var scrollView: NSScrollView?
+    private var localMonitor: Any?
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        scrollView = enclosingScrollView
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeLocalMonitor()
+        guard window != nil else {
+            scrollView = nil
+            return
+        }
+
+        scrollView = enclosingScrollView
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self else { return event }
+            return self.handleScrollWheel(event)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            removeLocalMonitor()
+            scrollView = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    deinit {
+        removeLocalMonitor()
+    }
+
+    @discardableResult
+    func handleScrollWheel(_ event: NSEvent) -> NSEvent? {
+        handleScrollWheel(
+            eventWindow: event.window,
+            locationInWindow: event.locationInWindow,
+            modifierFlags: event.modifierFlags,
+            scrollingDeltaX: event.scrollingDeltaX,
+            scrollingDeltaY: event.scrollingDeltaY,
+            hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+            phase: event.phase
+        ) ? nil : event
+    }
+
+    @discardableResult
+    func handleScrollWheel(
+        eventWindow: NSWindow?,
+        locationInWindow: NSPoint,
+        modifierFlags: NSEvent.ModifierFlags,
+        scrollingDeltaX: CGFloat,
+        scrollingDeltaY: CGFloat,
+        hasPreciseScrollingDeltas: Bool,
+        phase: NSEvent.Phase
+    ) -> Bool {
+        guard let scrollView = self.scrollView ?? enclosingScrollView,
+              let window,
+              eventWindow === scrollView.window,
+              eventWindow === window,
+              !isHiddenOrHasHiddenAncestor,
+              !scrollView.isHiddenOrHasHiddenAncestor,
+              superview != nil,
+              let documentView = scrollView.documentView else {
+            return false
+        }
+        self.scrollView = scrollView
+        let point = scrollView.convert(locationInWindow, from: nil)
+        guard scrollView.bounds.contains(point),
+              !modifierFlags.contains(.shift),
+              phase != .cancelled else {
+            return false
+        }
+
+        let clipView = scrollView.contentView
+        let documentWidth = documentView.frame.width
+        let clipWidth = clipView.bounds.width
+        let maxOffset = max(0, documentWidth - clipWidth)
+        guard let newX = horizontalScrollWheelOffset(
+            currentOriginX: clipView.bounds.origin.x,
+            maxOffset: maxOffset,
+            scrollingDeltaX: scrollingDeltaX,
+            scrollingDeltaY: scrollingDeltaY,
+            hasPreciseScrollingDeltas: hasPreciseScrollingDeltas
+        ) else {
+            return false
+        }
+
+        clipView.scroll(to: NSPoint(x: newX, y: clipView.bounds.origin.y))
+        scrollView.reflectScrolledClipView(clipView)
+        return true
+    }
+
+    private func removeLocalMonitor() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+}
+
 // MARK: - Console mode
 
 enum ConsoleMode: Equatable {
@@ -50,6 +180,7 @@ public struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var appState: AppState
     public let onHeightChange: (@MainActor (CGFloat) -> Void)?
+    public let onShowOnboarding: (@MainActor () -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var morphNS
@@ -62,17 +193,21 @@ public struct DashboardView: View {
     @State private var dispatchSettingsExpanded = false
     @State private var hooksSettingsExpanded = false
 
-    init(appState: AppState, initialMode: ConsoleMode) {
-        self.init(appState: appState)
+    init(appState: AppState, initialMode: ConsoleMode, dispatchSettingsExpanded: Bool = false,
+         onShowOnboarding: (@MainActor () -> Void)? = nil) {
+        self.init(appState: appState, onShowOnboarding: onShowOnboarding)
         _mode = State(initialValue: initialMode)
+        _dispatchSettingsExpanded = State(initialValue: dispatchSettingsExpanded)
     }
 
     public init(
         appState: AppState,
-        onHeightChange: (@MainActor (CGFloat) -> Void)? = nil
+        onHeightChange: (@MainActor (CGFloat) -> Void)? = nil,
+        onShowOnboarding: (@MainActor () -> Void)? = nil
     ) {
         self.appState = appState
         self.onHeightChange = onHeightChange
+        self.onShowOnboarding = onShowOnboarding
     }
 
     private var runningTestCurl: String {
@@ -204,7 +339,14 @@ public struct DashboardView: View {
         }
     }
 
-    private func countPill(_ label: String, dot: Color? = nil) -> some View {
+}
+
+private struct CountPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let label: String
+    var dot: Color? = nil
+
+    var body: some View {
         HStack(spacing: 4) {
             if let dot { Circle().fill(dot).frame(width: 5, height: 5) }
             Text(label)
@@ -216,6 +358,9 @@ public struct DashboardView: View {
         .fixedSize()
     }
 
+}
+
+extension DashboardView {
     private func settingsCard<Content: View>(
         _ title: String, expanded: Binding<Bool>, active: Int, total: Int,
         warning: Bool = false, mcp: String? = nil, @ViewBuilder content: () -> Content
@@ -234,8 +379,8 @@ public struct DashboardView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Text(title).font(.system(size: 13, weight: .semibold))
-                        countPill("\(active)/\(total)", dot: dot)
-                        if let mcp { countPill("MCP \(mcp)") }
+                        CountPill(label: "\(active)/\(total)", dot: dot)
+                        if let mcp { CountPill(label: "MCP \(mcp)") }
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 11, weight: .semibold))
@@ -272,51 +417,18 @@ public struct DashboardView: View {
 
     private var dispatchSettingsCapsule: some View {
         let installed = appState.dispatchProfiles.filter(\.installed)
+        let enabledCount = installed.filter(\.enabled).count
         let detected = appState.detectedMCPTargets
-        let count = detected.filter { appState.mcpStatuses[$0]?.installed == true }.count
-        let summary = "\(count)/\(detected.count)"
+        let mcpCount = detected.filter { appState.mcpStatuses[$0]?.installed == true }.count
+        let summary = "\(mcpCount)/\(detected.count)"
         return settingsCard("Agent 转发调度", expanded: $dispatchSettingsExpanded,
-                            active: installed.filter(\.enabled).count, total: installed.count,
+                            active: enabledCount, total: installed.count,
                             mcp: detected.isEmpty ? nil : summary) {
             Text("唤起本机已登录 Agent，无需额外 API Key")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Color.secondary)
                 .lineLimit(1)
-            if installed.isEmpty {
-                Text("未检测到可唤起的本地 Agent CLI")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.secondary)
-            } else {
-                ForEach(installed) { profile in
-                    HStack(spacing: 8) {
-                        AgentBrandIcon(kind: profile.kind, size: 17)
-                        Text(profile.displayName)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Toggle(profile.displayName, isOn: Binding(
-                            get: { profile.enabled },
-                            set: { appState.setDispatchAgentEnabled($0, slug: profile.slug) }
-                        ))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    }
-                    .help(profile.executablePath ?? profile.slug)
-                }
-            }
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-            HStack(spacing: 6) {
-                Text("MCP 调度导入").font(.system(size: 11.5, weight: .semibold))
-                countPill(summary)
-                Spacer(minLength: 0)
-                importAllButton(empty: detected.isEmpty) { appState.installAllMCP() }
-                    .help("一键导入 MCP 调度配置")
-            }
-            if detected.isEmpty {
-                Text("未检测到可自动导入 MCP 的本地 Agent")
-                    .font(.system(size: 11)).foregroundStyle(Color.secondary)
-            } else {
-                ForEach(detected) { target in mcpTargetRow(target) }
-            }
+            DispatchChipRows(appState: appState)
             HStack(spacing: 8) {
                 Button { appState.installDispatchTools() } label: {
                     HStack(spacing: 5) {
@@ -351,34 +463,197 @@ public struct DashboardView: View {
             }
         }
     }
+}
 
-    private func mcpTargetRow(_ target: MCPDispatchTarget) -> some View {
-        let status = appState.mcpStatuses[target]
-        let installed = status?.installed == true
-        return HStack(spacing: 6) {
-            AgentBrandIcon(kind: target.agentKind, size: 17)
-            Text(target.displayName).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-            Spacer(minLength: 0)
-            Circle().fill(installed ? Color(hex: "#22C55E") : Color.secondary).frame(width: 5, height: 5)
-            Text(installed ? "已接入" : "未接入").foregroundStyle(Color.primary)
-            Button { appState.installMCP(for: target) } label: {
-                Text(installed ? "更新" : "导入")
-                    .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                    .contentShape(Capsule())
-            }
-            if installed {
-                Button { appState.uninstallMCP(for: target) } label: {
-                    Image(systemName: "xmark.circle").font(.system(size: 12)).foregroundStyle(Color.secondary)
+@MainActor
+struct DispatchChipRows: View {
+    @ObservedObject var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let installed = appState.dispatchProfiles.filter(\.installed)
+        let enabledCount = installed.filter(\.enabled).count
+        let detected = appState.detectedMCPTargets
+        let mcpCount = detected.filter { appState.mcpStatuses[$0]?.installed == true }.count
+        let skillCount = detected.filter { appState.mcpStatuses[$0]?.skillInstalled == true }.count
+        let summary = "\(mcpCount)/\(detected.count)"
+        return VStack(spacing: 6) {
+            dispatchChipRow("Agent", icon: "cpu", count: "\(enabledCount)/\(installed.count)") {
+                if installed.isEmpty {
+                    Text("未检测到本地 CLI").foregroundStyle(Color.secondary)
+                } else {
+                    ForEach(installed) { profile in
+                        agentChip(for: profile)
+                    }
                 }
-                .help("移除 \(target.displayName) MCP 调度配置")
+            }
+            dispatchChipRow("MCP", icon: "puzzlepiece.extension", count: summary) {
+                dispatchImportChip(installed: mcpCount, total: detected.count) {
+                    appState.installAllMCP()
+                }
+                .help("一键导入 MCP 调度配置与 Skill")
+                ForEach(detected) { target in
+                    if let status = appState.mcpStatuses[target] {
+                        mcpChip(for: status)
+                    }
+                }
+                if mcpCount > 0 {
+                    dispatchRemoveChip { appState.uninstallAllMCP() }
+                        .help("移除已检测 Agent 的 MCP 调度配置与配套 Skill，保留 Antigravity 插件内置 Skill")
+                }
+            }
+            dispatchChipRow("Skill", icon: "sparkles", count: "\(skillCount)/\(detected.count)") {
+                dispatchImportChip(installed: skillCount, total: detected.count) {
+                    appState.installAllSkills()
+                }
+                .help("将 serein-dispatch Skill 同步导入所有已检测到的本地 Agent")
+                ForEach(detected) { target in skillChip(for: target) }
+                if appState.hasRemovableSkills {
+                    dispatchRemoveChip { appState.uninstallAllSkills() }
+                        .help("移除所有独立安装的调度 Skill，保留 Antigravity 插件内置 Skill")
+                }
             }
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 10.5, weight: .medium))
-        .help(status?.configPath ?? target.displayName)
     }
 
+    private func dispatchChipRow<Chips: View>(
+        _ title: String, icon: String, count: String, @ViewBuilder chips: () -> Chips
+    ) -> some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 14)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 34, alignment: .leading)
+                CountPill(label: count)
+            }
+            .frame(width: 96, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) { chips() }
+                    .padding(.trailing, 12)
+                    .frame(height: 26)
+                    .background(HorizontalWheelScrollBridge())
+            }
+            .buttonStyle(.plain)
+            .mask {
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 12)
+                }
+            }
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .lineLimit(1)
+        .frame(height: 26)
+    }
+
+    private func dispatchImportChip(installed: Int, total: Int, action: @escaping () -> Void) -> some View {
+        let empty = total == 0
+        return Button(action: action) {
+            Text(!empty && installed == total ? "全部更新" : "全部导入")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(Color.accentColor.opacity(empty ? 0.06 : 0.15), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .disabled(empty)
+        .opacity(empty ? 0.55 : 1)
+    }
+
+    private func dispatchRemoveChip(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("移除全部")
+                .foregroundStyle(Color.secondary)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .contentShape(Capsule())
+        }
+    }
+
+    private func selectableChip(
+        kind: AgentKind, name: String, selected: Bool, action: @escaping () -> Void
+    ) -> some View {
+        let label: String
+        switch kind {
+        case .deepseekHarness: label = "DeepSeek"
+        case .copilot: label = "Copilot CLI"
+        default: label = name
+        }
+        let green = Color(hex: "#22C55E")
+        let fill = selected ? green.opacity(colorScheme == .light ? 0.14 : 0.20)
+            : Color.primary.opacity(colorScheme == .light ? 0.07 : 0.12)
+        let stroke = selected ? green.opacity(0.35) : Color.primary.opacity(0.10)
+        return Button(action: action) {
+            HStack(spacing: 4) {
+                AgentBrandIcon(kind: kind, size: 13)
+                Text(label)
+                    .foregroundStyle(Color.primary)
+                Image(systemName: selected ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(selected ? green : Color.secondary)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(fill, in: Capsule())
+            .overlay(Capsule().strokeBorder(stroke, lineWidth: 0.8))
+            .contentShape(Capsule())
+        }
+        .fixedSize()
+    }
+
+    private func agentChip(for profile: DispatchAgentProfile) -> some View {
+        let action = "点击\(profile.enabled ? "禁用" : "启用")唤起 \(profile.displayName)"
+        return selectableChip(kind: profile.kind, name: profile.displayName, selected: profile.enabled) {
+            appState.setDispatchAgentEnabled(!profile.enabled, slug: profile.slug)
+        }
+        .accessibilityLabel(action)
+        .help("\(action)\n\(profile.executablePath ?? profile.slug)")
+    }
+
+    private func mcpChip(for status: MCPTargetStatus) -> some View {
+        let target = status.target
+        let action = "点击\(status.installed ? "移除" : "导入") \(target.displayName) MCP 调度配置"
+        let config = "MCP: \(status.configPath) · \(status.installed ? "已接入" : "未接入")"
+        let skill = "Skill: \(status.skillPath) · \(status.skillInstalled ? "已导入" : "未导入")"
+        return selectableChip(kind: target.agentKind, name: target.displayName, selected: status.installed) {
+            appState.toggleMCP(for: target)
+        }
+        .accessibilityLabel(action)
+        .help("\(action)\n\(config)\n\(skill)")
+        .contextMenu {
+            if status.installed {
+                Button("更新 \(target.displayName) MCP") { appState.installMCP(for: target) }
+                Button("移除 \(target.displayName) MCP") { appState.uninstallMCP(for: target) }
+            }
+        }
+    }
+
+    private func skillChip(for target: MCPDispatchTarget) -> some View {
+        let status = appState.mcpStatuses[target]
+        let installed = status?.skillInstalled == true
+        let pluginOnly = appState.isPluginOnlySkill(for: target)
+        let standalone = appState.hookHomeDirectory.appendingPathComponent(target.skillRelativePath).path
+        let path = installed && !pluginOnly ? standalone : (status?.skillPath ?? standalone)
+        let action = pluginOnly ? "随 Antigravity 插件内置，点击同步最新 Skill"
+            : "点击\(installed ? "移除" : "导入") \(target.displayName) 调度 Skill"
+        return selectableChip(kind: target.agentKind, name: target.displayName, selected: installed) {
+            appState.toggleSkill(for: target)
+        }
+        .accessibilityLabel(action)
+        .help("\(action)\n\(path)")
+    }
+
+}
+
+extension DashboardView {
     private var hooksQuickCopyCapsule: some View {
         let detected = appState.detectedHookTargets
         let installed = detected.compactMap { appState.hookStatuses[$0] }.filter(\.installed)
@@ -405,7 +680,7 @@ public struct DashboardView: View {
                 .padding(.vertical, 4)
             } else {
                 ForEach(detected) { target in
-                    hookTargetRow(target)
+                    HookTargetRow(appState: appState, target: target)
                 }
             }
 
@@ -463,7 +738,16 @@ public struct DashboardView: View {
         }
     }
 
-    private func hookTargetRow(_ target: HookTarget) -> some View {
+}
+
+@MainActor
+struct HookTargetRow: View {
+    @ObservedObject var appState: AppState
+    let target: HookTarget
+    var trustLabel = "终端授权"
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let status = appState.hookStatuses[target]
         let installed = status?.installed ?? false
         let needsTrust = installed && (status?.needsTrust ?? false)
@@ -502,7 +786,7 @@ public struct DashboardView: View {
                 Button {
                     appState.launchCodexTrustInTerminal()
                 } label: {
-                    Text("终端授权")
+                    Text(trustLabel)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color.primary)
                         .padding(.horizontal, 8)
@@ -557,6 +841,9 @@ public struct DashboardView: View {
         .padding(.vertical, 3)
     }
 
+}
+
+extension DashboardView {
     private func hookRow(key: String, kind: AgentKind?, title: String, snippet: String) -> some View {
         let copied = copiedKey == key
 
@@ -903,33 +1190,50 @@ public struct DashboardView: View {
                         offlineText: "未监听"
                     )
 
-                    Button {
-                        appState.refreshNow()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("手动刷新")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer(minLength: 0)
-                            Text("立即采集")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(Color.secondary)
+                    HStack(spacing: 6) {
+                        if let onShowOnboarding {
+                            Button { onShowOnboarding() } label: {
+                                Label("使用引导", systemImage: "book.closed")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 32)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .foregroundStyle(Color.primary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(Capsule().fill(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14)))
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14), lineWidth: 0.8))
-                        .contentShape(Capsule())
+                        refreshButton
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
             dispatchSettingsCapsule
             hooksQuickCopyCapsule
         }
+    }
+
+    private var refreshButton: some View {
+        Button {
+            appState.refreshNow()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("手动刷新")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 0)
+                Text("立即采集")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.secondary)
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(Capsule().fill(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14)))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14), lineWidth: 0.8))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func statusRow(
@@ -1079,7 +1383,7 @@ private struct ConsoleSubtitle: View {
     }
 }
 
-private struct AgentIconWell: View {
+struct AgentIconWell: View {
     var body: some View {
         ZStack {
             Circle().fill(Color(hex: "#FBFCFF").opacity(0.95))
@@ -1429,7 +1733,7 @@ struct ChildAgentGlassCapsule: View {
     }
 }
 
-private extension AgentRunState {
+extension AgentRunState {
     var consoleColor: Color {
         switch self {
         case .waitingApproval, .error: return .red
@@ -1441,7 +1745,7 @@ private extension AgentRunState {
     }
 }
 
-private struct AgentStatusRing: View {
+struct AgentStatusRing: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let state: AgentRunState
     var isAnimating: Bool = true

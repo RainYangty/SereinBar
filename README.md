@@ -135,29 +135,39 @@ Dispatch routes accept local clients only — any `Origin` header or a non-loopb
 rejected with 403 — and return 404 for unknown/uninstalled agents, 403 for a disabled agent, 400
 for an empty prompt, a missing working directory or a depth outside `0…2`.
 
-### One-click MCP dispatch auto-importer (10 targets)
+### One-click MCP & Skill dispatch auto-importer (10 targets)
 
-The **Agent 转发调度 (Agent Dispatch)** card in Settings imports, updates or removes the
-`serein-bar-dispatch` MCP server for up to **10 locally detected targets**, showing an
-`installed/detected` `MCP n/m` badge next to the card title:
+The **Agent 转发调度 (Agent Dispatch)** card in Settings presents **Agent**, **MCP**, and **Skill**
+as three compact, mouse-wheel-scrollable single-line chip rows so you can selectively toggle or
+bulk-import `serein-bar-dispatch` MCP configs and `serein-dispatch/SKILL.md` for up to **10 locally
+detected targets**, showing an `installed/detected` `MCP n/m` badge next to the card title:
 
-| # | Agent | MCP config |
-|---|---|---|
-| 1 | **Antigravity** | `~/.gemini/config/plugins/serein-bar/mcp_config.json` (plus `skills/serein-dispatch/SKILL.md` and both dispatch scripts) |
-| 2 | **Claude Code** | `~/.claude.json` |
-| 3 | **Codex** | `~/.codex/config.toml` (managed `[mcp_servers.serein-bar-dispatch]` block) |
-| 4 | **OpenCode** | `~/.config/opencode/opencode.json` (`mcp` key, local command array) |
-| 5 | **Gemini CLI** | `~/.gemini/settings.json` |
-| 6 | **Cursor** | `~/.cursor/mcp.json` |
-| 7 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
-| 8 | **GitHub Copilot CLI** | `~/.copilot/mcp-config.json` |
-| 9 | **Qwen Code** | `~/.qwen/settings.json` |
-| 10 | **Droid** | `~/.factory/mcp.json` |
+| # | Agent | MCP config | Skill path |
+|---|---|---|---|
+| 1 | **Antigravity** | `~/.gemini/config/plugins/serein-bar/mcp_config.json` | Bundled inside plugin (`skills/serein-dispatch/SKILL.md`) |
+| 2 | **Claude Code** | `~/.claude.json` | `~/.claude/skills/serein-dispatch/SKILL.md` |
+| 3 | **Codex** | `~/.codex/config.toml` (managed `[mcp_servers.serein-bar-dispatch]` block) | `~/.codex/skills/serein-dispatch/SKILL.md` |
+| 4 | **OpenCode** | `~/.config/opencode/opencode.json` (`mcp` key, local command array) | `~/.config/opencode/skills/serein-dispatch/SKILL.md` |
+| 5 | **Gemini CLI** | `~/.gemini/settings.json` | `~/.gemini/skills/serein-dispatch/SKILL.md` |
+| 6 | **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/serein-dispatch/SKILL.md` |
+| 7 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | `~/.codeium/windsurf/skills/serein-dispatch/SKILL.md` |
+| 8 | **GitHub Copilot CLI** | `~/.copilot/mcp-config.json` | `~/.copilot/skills/serein-dispatch/SKILL.md` |
+| 9 | **Qwen Code** | `~/.qwen/settings.json` | `~/.qwen/skills/serein-dispatch/SKILL.md` |
+| 10 | **Droid** | `~/.factory/mcp.json` | `~/.factory/skills/serein-dispatch/SKILL.md` |
 
-Every write is merged and idempotent: sibling MCP servers and unrelated user settings are
-preserved, **更新 (Update)** replaces only the SereinBar entry, and the `×` button removes it.
-The same card also offers **安装 CLI / 更新 CLI** and **复制 MCP 配置** (a copy-ready server block
-for any other MCP client).
+Every write is merged and idempotent: sibling MCP servers, sibling skills and unrelated user settings
+are preserved. Importing MCP automatically syncs the matching `serein-dispatch` Skill; you can also
+toggle any client's Agent whitelist, MCP, or Skill individually (right-click an installed MCP chip
+to update it in place), or use **全部导入 / 全部更新 / 移除全部**. The same card also offers
+**安装 CLI / 更新 CLI** and **复制 MCP 配置** (a copy-ready server block for any other MCP client).
+
+### First-launch onboarding guide
+
+On first launch, SereinBar opens a 4-step Liquid Glass onboarding guide that demonstrates live ring
+states and the expandable parent → child task tree, and lets you configure Hook/Plugin import,
+Agent Dispatch (MCP + Skill + CLI), desktop notifications, launch at login, and auto-updates in one
+place. Once shown it will not pop up again automatically; reopen it anytime from the status bar
+right-click menu (**使用引导…**) or **Settings → 使用引导**.
 
 ## Human-readable task titles
 
@@ -316,8 +326,9 @@ Sources/SereinBar/
 │   └── AgentDispatcher.swift   local Agent dispatch hub: CLI catalog, per-agent enable list, depth guard,
 │                               timeout, cancel, live output tail, parent → child environment injection
 ├── UI/
-│   ├── MenuBarController.swift   NSStatusItem live ring, popover console, right-click menu
+│   ├── MenuBarController.swift   NSStatusItem live ring, popover console, right-click menu, onboarding wiring
 │   ├── DashboardView.swift       agent console, subagent tree + collapsible settings/import/update cards
+│   ├── OnboardingView.swift      4-step Liquid Glass first-launch interactive demo & setup wizard
 │   └── VisualEffects.swift       glass effects, brand icons, formatters
 └── Updates/
     └── ReleaseUpdater.swift      GitHub Releases updater: semantic versions, SHA-256 + code signature checks

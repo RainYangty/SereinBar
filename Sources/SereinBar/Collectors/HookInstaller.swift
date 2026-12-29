@@ -84,6 +84,24 @@ public enum MCPDispatchTarget: String, CaseIterable, Identifiable, Sendable, Has
     }
 
     fileprivate var serverKey: String { self == .opencode ? "mcp" : "mcpServers" }
+
+    /// Path, relative to the user's home directory, where this agent loads the
+    /// `serein-dispatch` Skill. Always nested inside the agent's own config
+    /// directory so no stray top-level folders (e.g. `.agents`) are created.
+    public var skillRelativePath: String {
+        switch self {
+        case .antigravity: return ".gemini/config/skills/serein-dispatch/SKILL.md"
+        case .claudeCode: return ".claude/skills/serein-dispatch/SKILL.md"
+        case .codex: return ".codex/skills/serein-dispatch/SKILL.md"
+        case .opencode: return ".config/opencode/skills/serein-dispatch/SKILL.md"
+        case .geminiCLI: return ".gemini/skills/serein-dispatch/SKILL.md"
+        case .cursor: return ".cursor/skills/serein-dispatch/SKILL.md"
+        case .windsurf: return ".codeium/windsurf/skills/serein-dispatch/SKILL.md"
+        case .copilot: return ".copilot/skills/serein-dispatch/SKILL.md"
+        case .qwenCode: return ".qwen/skills/serein-dispatch/SKILL.md"
+        case .droid: return ".factory/skills/serein-dispatch/SKILL.md"
+        }
+    }
 }
 
 public struct MCPTargetStatus: Equatable, Sendable {
@@ -91,6 +109,24 @@ public struct MCPTargetStatus: Equatable, Sendable {
     public let installed: Bool
     public let configPath: String
     public let detected: Bool
+    public let skillInstalled: Bool
+    public let skillPath: String
+
+    public init(
+        target: MCPDispatchTarget,
+        installed: Bool,
+        configPath: String,
+        detected: Bool,
+        skillInstalled: Bool = false,
+        skillPath: String = ""
+    ) {
+        self.target = target
+        self.installed = installed
+        self.configPath = configPath
+        self.detected = detected
+        self.skillInstalled = skillInstalled
+        self.skillPath = skillPath
+    }
 }
 
 public struct HookTargetStatus: Equatable, Sendable {
@@ -309,6 +345,19 @@ public enum HookInstaller {
 
     private static func antigravityPluginDirectory(homeDirectory: URL) -> URL {
         homeDirectory.appendingPathComponent(".gemini/config/plugins/serein-bar")
+    }
+
+    private static let pluginSkillPath = "skills/serein-dispatch/SKILL.md"
+
+    private static func skillDestination(for target: MCPDispatchTarget, homeDirectory: URL) -> URL {
+        if target == .antigravity {
+            let plugin = antigravityPluginDirectory(homeDirectory: homeDirectory)
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: plugin.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return plugin.appendingPathComponent(pluginSkillPath)
+            }
+        }
+        return homeDirectory.appendingPathComponent(target.skillRelativePath)
     }
 
     private static func openCodePluginURL(homeDirectory: URL) -> URL {
@@ -954,10 +1003,9 @@ public enum HookInstaller {
         let wrapper = "#!/bin/sh\nexec \(quote(python)) \(quote(script.path)) --port \(port) \"$@\"\n"
         try writeFile(Data(wrapper.utf8), to: dispatchCLIURL(homeDirectory: homeDirectory), permissions: 0o755)
         let config = homeDirectory.appendingPathComponent(".gemini/config")
-        let skill = "skills/serein-dispatch/SKILL.md"
         if FileManager.default.fileExists(atPath: config.path),
-           FileManager.default.fileExists(atPath: source.appendingPathComponent(skill).path) {
-            try copyFile(from: source.appendingPathComponent(skill), to: config.appendingPathComponent(skill))
+           FileManager.default.fileExists(atPath: source.appendingPathComponent(pluginSkillPath).path) {
+            try installSkill(target: .antigravity, homeDirectory: homeDirectory, pluginSourceDirectory: source)
         }
     }
 
@@ -1014,7 +1062,89 @@ public enum HookInstaller {
                 installed = target == .antigravity || arguments?.contains(where: { $0.hasSuffix("serein_mcp.py") }) == true
             }
         }
-        return MCPTargetStatus(target: target, installed: installed, configPath: url.path, detected: detected)
+        let fileManager = FileManager.default
+        var skillURL = skillDestination(for: target, homeDirectory: homeDirectory)
+        if target == .antigravity, !fileManager.fileExists(atPath: skillURL.path) {
+            let standalone = homeDirectory.appendingPathComponent(target.skillRelativePath)
+            if fileManager.fileExists(atPath: standalone.path) { skillURL = standalone }
+        }
+        return MCPTargetStatus(
+            target: target,
+            installed: installed,
+            configPath: url.path,
+            detected: detected,
+            skillInstalled: fileManager.fileExists(atPath: skillURL.path),
+            skillPath: skillURL.path
+        )
+    }
+
+    // MARK: - Dispatch Skill install / uninstall
+
+    private static func skillSourceFile(pluginSourceDirectory: URL?) throws -> URL {
+        guard let source = pluginSourceDirectory ?? defaultPluginSourceDirectory() else {
+            throw HookInstallerError.pluginSourceNotFound
+        }
+        let file = source.appendingPathComponent(pluginSkillPath)
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            throw HookInstallerError.pluginSourceNotFound
+        }
+        return file
+    }
+
+    /// Installs the bundled `serein-dispatch/SKILL.md` into the target agent's own
+    /// config directory. Antigravity prefers its plugin bundle when present so it
+    /// never registers duplicate skill entries.
+    public static func installSkill(
+        target: MCPDispatchTarget,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        pluginSourceDirectory: URL? = nil
+    ) throws {
+        let file = try skillSourceFile(pluginSourceDirectory: pluginSourceDirectory)
+        try copyFile(from: file, to: skillDestination(for: target, homeDirectory: homeDirectory))
+    }
+
+    /// Installs the Skill only for locally detected agents.
+    public static func installAllSkills(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory,
+        executableSearchPaths: [String]? = nil,
+        pluginSourceDirectory: URL? = nil
+    ) throws {
+        for target in detectedMCPTargets(homeDirectory: homeDirectory,
+                                         applicationsDirectory: applicationsDirectory,
+                                         executableSearchPaths: executableSearchPaths) {
+            try installSkill(target: target, homeDirectory: homeDirectory,
+                             pluginSourceDirectory: pluginSourceDirectory)
+        }
+    }
+
+    /// Removes only the `serein-dispatch` skill directory, leaving sibling skills
+    /// (and Antigravity's plugin bundle) untouched.
+    public static func uninstallSkill(
+        target: MCPDispatchTarget,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let fileManager = FileManager.default
+        let directory = homeDirectory.appendingPathComponent(target.skillRelativePath).deletingLastPathComponent()
+        guard fileManager.fileExists(atPath: directory.path) else { return }
+        do {
+            try fileManager.removeItem(at: directory)
+        } catch {
+            throw HookInstallerError.ioFailed("无法移除 \(directory.path)：\(error.localizedDescription)")
+        }
+    }
+
+    /// Removes the standalone `serein-dispatch` Skill for every locally detected agent.
+    public static func uninstallAllSkills(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory,
+        executableSearchPaths: [String]? = nil
+    ) throws {
+        for target in detectedMCPTargets(homeDirectory: homeDirectory,
+                                         applicationsDirectory: applicationsDirectory,
+                                         executableSearchPaths: executableSearchPaths) {
+            try uninstallSkill(target: target, homeDirectory: homeDirectory)
+        }
     }
 
     public static func installAllMCP(
@@ -1037,6 +1167,7 @@ public enum HookInstaller {
         guard let source = pluginSourceDirectory ?? defaultPluginSourceDirectory() else {
             throw HookInstallerError.pluginSourceNotFound
         }
+        _ = try skillSourceFile(pluginSourceDirectory: source)
         if target == .antigravity {
             let destination = antigravityPluginDirectory(homeDirectory: homeDirectory)
             for path in ["scripts/serein_mcp.py", "scripts/serein_dispatch.py", "mcp_config.json"] {
@@ -1055,9 +1186,7 @@ public enum HookInstaller {
         let url = homeDirectory.appendingPathComponent(target.relativePath)
         let python = resolvedPythonPath(executableSearchPaths: executableSearchPaths)
         let args = mcpArguments(homeDirectory: homeDirectory, port: port)
-        var entry: [String: Any] = ["command": python, "args": args]
-        switch target {
-        case .codex:
+        if target == .codex {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
             let command = String(decoding: try encoder.encode(python), as: UTF8.self)
@@ -1069,26 +1198,36 @@ public enum HookInstaller {
             args = \(arguments)
             # END serein-bar-dispatch
             """)
-            return
-        case .claudeCode, .droid: entry["type"] = "stdio"
-        case .copilot:
-            entry["type"] = "local"
-            entry["tools"] = ["*"]
-        case .opencode: entry = ["type": "local", "command": [python] + args, "enabled": true]
-        default: break
+        } else {
+            var entry: [String: Any] = ["command": python, "args": args]
+            switch target {
+            case .claudeCode, .droid: entry["type"] = "stdio"
+            case .copilot:
+                entry["type"] = "local"
+                entry["tools"] = ["*"]
+            case .opencode: entry = ["type": "local", "command": [python] + args, "enabled": true]
+            default: break
+            }
+            try updateMCPJSON(url, key: target.serverKey, entry: entry)
         }
-        try updateMCPJSON(url, key: target.serverKey, entry: entry)
+        // Sync the dispatch Skill only after the MCP config validated and wrote cleanly.
+        try installSkill(target: target, homeDirectory: homeDirectory, pluginSourceDirectory: source)
     }
 
     public static func uninstallMCP(
         target: MCPDispatchTarget, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let url = homeDirectory.appendingPathComponent(target.relativePath)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        switch target {
-        case .antigravity: try FileManager.default.removeItem(at: url)
-        case .codex: try updateCodex(url, block: nil)
-        default: try updateMCPJSON(url, key: target.serverKey, entry: nil)
+        if FileManager.default.fileExists(atPath: url.path) {
+            switch target {
+            case .antigravity: try FileManager.default.removeItem(at: url)
+            case .codex: try updateCodex(url, block: nil)
+            default: try updateMCPJSON(url, key: target.serverKey, entry: nil)
+            }
+        }
+        // Antigravity's Skill lives in its plugin bundle and must survive MCP removal.
+        if target != .antigravity {
+            try uninstallSkill(target: target, homeDirectory: homeDirectory)
         }
     }
 
@@ -1193,20 +1332,26 @@ public enum HookInstaller {
     private static let requiredPluginFiles = ["plugin.json", "hooks.json", "assets/logo.svg", "scripts/report_status.py"]
 
     private static func copyAntigravityMCP(source: URL, destination: URL, port: UInt16) throws {
-        for path in ["scripts/serein_dispatch.py", "scripts/serein_mcp.py", "skills/serein-dispatch/SKILL.md", "mcp_config.json"] {
+        for path in ["scripts/serein_dispatch.py", "scripts/serein_mcp.py", "mcp_config.json", pluginSkillPath] {
             let file = source.appendingPathComponent(path)
             guard FileManager.default.fileExists(atPath: file.path) else { continue }
             let target = destination.appendingPathComponent(path)
-            if path == "mcp_config.json", port != defaultPort,
-               var config = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any],
-               var servers = config["mcpServers"] as? [String: [String: Any]],
-               var args = servers["serein-bar-dispatch"]?["args"] as? [String] {
+            if path == "mcp_config.json" {
+                var config = try parseJSONObject(Data(contentsOf: file), path: file.path)
+                guard var servers = config["mcpServers"] as? [String: [String: Any]],
+                      var args = servers[serverID]?["args"] as? [String] else {
+                    throw HookInstallerError.invalidJSON(file.path)
+                }
+                if port == defaultPort {
+                    try copyFile(from: file, to: target)
+                    continue
+                }
                 if let index = args.firstIndex(of: "--port"), index + 1 < args.count {
                     args[index + 1] = String(port)
                 } else {
                     args += ["--port", String(port)]
                 }
-                servers["serein-bar-dispatch"]?["args"] = args
+                servers[serverID]?["args"] = args
                 config["mcpServers"] = servers
                 try writeFile(JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .withoutEscapingSlashes]), to: target)
             } else {
