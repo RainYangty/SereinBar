@@ -14,6 +14,20 @@ public actor HookServer: HookServerProtocol {
 
     private var listener: NWListener?
     private var events: [String: HookEventRecord] = [:]
+    private struct CachedTitle {
+        var title: String
+        var isFallback: Bool
+        var updatedAt: Date
+    }
+    private var knownTitles: [String: CachedTitle] = [:]
+    private struct CachedParent {
+        let parentKind: AgentKind
+        let parentSessionId: String?
+        let parentSessionTitle: String?
+        let updatedAt: Date
+    }
+    private var knownParents: [String: CachedParent] = [:]
+    private static let parentTTL: TimeInterval = 1800
     private var onEvent: (@Sendable () -> Void)?
 
     private nonisolated let queue = DispatchQueue(
@@ -21,7 +35,14 @@ public actor HookServer: HookServerProtocol {
         qos: .userInitiated
     )
 
-    public init(port: UInt16 = 47321) {
+    private var dispatcher: (any AgentDispatching)?
+
+    public func setDispatcher(_ dispatcher: any AgentDispatching) {
+        self.dispatcher = dispatcher
+    }
+
+    public init(port: UInt16 = 47321, dispatcher: (any AgentDispatching)? = nil) {
+        self.dispatcher = dispatcher
         self.port = port
     }
 
@@ -81,6 +102,15 @@ public actor HookServer: HookServerProtocol {
 
     // MARK: - Events
 
+    public static func normalizedTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let title = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !title.isEmpty { return title.count > 80 ? String(title.prefix(79)) + "…" : title }
+        }
+        return nil
+    }
+
     public func activeEvents(now: Date) async -> [AgentKind: HookEventRecord] {
         prune(now: now)
         return Dictionary(events.values.map { ($0.kind, $0) },
@@ -107,7 +137,7 @@ public actor HookServer: HookServerProtocol {
         }
         let parentSession = payload.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let receivedAt = payload.timestamp ?? now
-        let record = HookEventRecord(
+        var record = HookEventRecord(
             kind: kind,
             state: state,
             projectPath: payload.projectPath,
@@ -118,18 +148,86 @@ public actor HookServer: HookServerProtocol {
             isSubagent: payload.isSubagent || parentKind != nil,
             sessionId: payload.sessionId,
             parentKind: parentKind,
-            parentSessionId: parentSession?.isEmpty == false ? parentSession : nil
+            parentSessionId: parentSession?.isEmpty == false ? parentSession : nil,
+            parentSessionTitle: Self.normalizedTitle(payload.parentSessionTitle),
+            dispatchTaskId: payload.dispatchTaskId
         )
+        let reference = max(now, receivedAt)
         let session = payload.sessionId.flatMap { $0.isEmpty ? nil : $0 }
+        let sessionKey = session.map { "\(kind.rawValue)::\($0)" } ?? kind.rawValue
+        let dispatchID = record.dispatchTaskId.flatMap { $0.isEmpty ? nil : $0 }
+        let isSameSessionChild = record.parentKind == kind && record.parentSessionId == session
+        let canPromote = session != nil && !isSameSessionChild && dispatchID == nil
+        if canPromote, let cached = knownParents[sessionKey],
+           reference.timeIntervalSince(cached.updatedAt) <= Self.parentTTL {
+            record.isSubagent = true
+            record.parentKind = record.parentKind ?? cached.parentKind
+            record.parentSessionId = record.parentSessionId ?? cached.parentSessionId
+            record.parentSessionTitle = record.parentSessionTitle ?? cached.parentSessionTitle
+        }
         let key: String
-        if record.isSubagent {
-            let identifier = session ?? parentKind?.rawValue ?? "default"
+        if let dispatchID {
+            key = "dispatch::" + dispatchID
+        } else if record.isSubagent {
+            let identifier = session ?? record.parentKind?.rawValue ?? "default"
             key = "child::\(kind.rawValue)::\(identifier)::\(record.parentSessionId ?? "")"
         } else {
-            key = session.map { "\(kind.rawValue)::\($0)" } ?? kind.rawValue
+            key = sessionKey
+        }
+        if let existing = events[key], existing.receivedAt > receivedAt {
+            prune(now: reference)
+            return
+        }
+
+        let incoming = Self.normalizedTitle(payload.sessionTitle)
+        if canPromote, record.parentKind != nil {
+            events.removeValue(forKey: sessionKey)
+            var previousTitle = knownTitles.removeValue(forKey: sessionKey)
+            for (oldKey, child) in events where oldKey != key && child.isSubagent
+                && child.kind == kind && child.sessionId == session && oldKey.hasPrefix("child::")
+                && !(child.parentKind == kind && child.parentSessionId == session) {
+                events.removeValue(forKey: oldKey)
+                previousTitle = knownTitles.removeValue(forKey: oldKey) ?? previousTitle
+            }
+            if incoming == nil, knownTitles[key] == nil {
+                knownTitles[key] = previousTitle
+            }
+        }
+        if let incoming {
+            if knownTitles[key] == nil || !payload.sessionTitleFallback {
+                knownTitles[key] = CachedTitle(title: incoming, isFallback: payload.sessionTitleFallback,
+                                               updatedAt: receivedAt)
+            } else {
+                knownTitles[key]?.updatedAt = receivedAt
+            }
+        } else if knownTitles[key] != nil {
+            knownTitles[key]?.updatedAt = receivedAt
+        }
+        record.sessionTitle = knownTitles[key]?.title ?? events[key]?.sessionTitle
+        if let parentKind = record.parentKind {
+            let parentKey = record.parentSessionId.map { "\(parentKind.rawValue)::\($0)" } ?? parentKind.rawValue
+            if let title = record.parentSessionTitle,
+               knownTitles[parentKey] == nil || payload.parentSessionTitle != nil {
+                knownTitles[parentKey] = CachedTitle(title: title, isFallback: false, updatedAt: receivedAt)
+            }
+            record.parentSessionTitle = knownTitles[parentKey]?.title
+            if canPromote {
+                knownParents[sessionKey] = CachedParent(parentKind: parentKind,
+                                                        parentSessionId: record.parentSessionId,
+                                                        parentSessionTitle: record.parentSessionTitle,
+                                                        updatedAt: receivedAt)
+                if knownParents.count > 256,
+                   let oldest = knownParents.min(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+                    knownParents.removeValue(forKey: oldest.key)
+                }
+            }
+        }
+        if knownTitles.count > 256,
+           let oldest = knownTitles.min(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+            knownTitles.removeValue(forKey: oldest.key)
         }
         events[key] = record
-        prune(now: receivedAt)
+        prune(now: reference)
         if let onEvent {
             onEvent()
         }
@@ -137,6 +235,7 @@ public actor HookServer: HookServerProtocol {
 
     private func prune(now: Date) {
         events = events.filter { $0.value.expiresAt > now }
+        knownParents = knownParents.filter { now.timeIntervalSince($0.value.updatedAt) <= Self.parentTTL }
     }
 
     // MARK: - Connection handling
@@ -151,10 +250,10 @@ public actor HookServer: HookServerProtocol {
             if let data = chunk.data, !data.isEmpty {
                 buffer.append(data)
             }
-            if let request = Self.parseHTTPRequest(buffer) {
+            if let request = Self.parseRequest(buffer) {
+                timeoutItem.cancel()
                 let response = await responseData(for: request)
                 await Self.sendResponse(response, on: connection)
-                timeoutItem.cancel()
                 return
             }
             if chunk.isComplete || chunk.error != nil { break }
@@ -165,7 +264,86 @@ public actor HookServer: HookServerProtocol {
         connection.cancel()
     }
 
-    private func responseData(for request: (method: String, path: String, body: Data)) async -> Data {
+    private struct Request {
+        let method: String
+        let path: String
+        let body: Data
+        let query: [URLQueryItem]
+        let localClient: Bool
+
+        func value(_ key: String) -> String? { query.first { $0.name == key }?.value }
+        func flag(_ key: String) -> Bool { value(key) == "1" || value(key)?.lowercased() == "true" }
+    }
+
+    private struct DispatchResponse: Encodable {
+        var ok = true
+        var agents: [DispatchAgentProfile]?
+        var tasks: [DispatchTaskRecord]?
+        var task: DispatchTaskRecord?
+        var error: String?
+    }
+
+    private func dispatchResponse(_ request: Request) async -> Data {
+        func reply(_ status: Int, _ result: DispatchResponse) -> Data {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let body = (try? encoder.encode(result)).map { String(decoding: $0, as: UTF8.self) }
+            return Self.httpResponse(status: body == nil ? 500 : status,
+                                     reason: HTTPURLResponse.localizedString(forStatusCode: status),
+                                     json: body ?? #"{"ok":false,"error":"encoding failed"}"#)
+        }
+        func failure(_ status: Int, _ message: String) -> Data {
+            reply(status, DispatchResponse(ok: false, error: message))
+        }
+        guard request.localClient else { return failure(403, "Local clients only") }
+        guard let dispatcher else { return failure(503, "Dispatcher unavailable") }
+        switch (request.method, request.path) {
+        case ("GET", "/dispatch/agents"):
+            return reply(200, DispatchResponse(agents: await dispatcher.availableAgents()))
+        case ("POST", "/dispatch/run"):
+            do {
+                let run = try JSONDecoder().decode(DispatchRunRequest.self, from: request.body)
+                let task = try await dispatcher.startTask(run)
+                guard run.wait == true else { return reply(202, DispatchResponse(task: task)) }
+                let timeout = min(3600, max(10, run.timeoutSeconds ?? 600)) + 2
+                let result = await dispatcher.waitForTask(id: task.id, timeoutSeconds: timeout)
+                return reply(200, DispatchResponse(task: result ?? task))
+            } catch is DecodingError {
+                return failure(400, "Invalid dispatch request")
+            } catch let error as DispatchError {
+                switch error {
+                case .agentDisabled: return failure(403, error.localizedDescription)
+                case .unknownAgent, .agentNotInstalled: return failure(404, error.localizedDescription)
+                default: return failure(400, error.localizedDescription)
+                }
+            } catch {
+                return failure(500, error.localizedDescription)
+            }
+        case ("GET", "/dispatch/tasks"):
+            var tasks = await dispatcher.allTasks()
+            if request.flag("activeOnly") { tasks.removeAll { !$0.status.isActive } }
+            return reply(200, DispatchResponse(tasks: tasks))
+        default:
+            let parts = request.path.split(separator: "/")
+            guard parts.count >= 3, parts[1] == "tasks" else { return failure(404, "Unknown route") }
+            let id = String(parts[2])
+            let task: DispatchTaskRecord?
+            if request.method == "GET", parts.count == 3 {
+                let timeout = request.value("timeout").flatMap(Double.init) ?? 25
+                let seconds = request.flag("wait") ? min(30, max(0.1, timeout)) : 0
+                task = await dispatcher.waitForTask(id: id, timeoutSeconds: seconds)
+            } else if request.method == "POST", parts.count == 4, parts[3] == "cancel" {
+                task = await dispatcher.cancelTask(id: id)
+            } else {
+                return failure(404, "Unknown route")
+            }
+            guard let task else { return failure(404, "Unknown task") }
+            return reply(200, DispatchResponse(task: task))
+        }
+    }
+
+    private func responseData(for request: Request) async -> Data {
+        if request.path.hasPrefix("/dispatch/") { return await dispatchResponse(request) }
         switch (request.method.uppercased(), request.path) {
         case ("GET", "/health"):
             return Self.httpResponse(
@@ -214,6 +392,11 @@ public actor HookServer: HookServerProtocol {
     /// Minimal HTTP/1.1 request parser for loopback hook traffic.
     /// Returns `nil` when the request is incomplete or malformed.
     public static func parseHTTPRequest(_ data: Data) -> (method: String, path: String, body: Data)? {
+        guard let request = parseRequest(data) else { return nil }
+        return (request.method, request.path, request.body)
+    }
+
+    private static func parseRequest(_ data: Data) -> Request? {
         guard !data.isEmpty else { return nil }
 
         let crlfSeparator = Data([0x0D, 0x0A, 0x0D, 0x0A])
@@ -248,11 +431,15 @@ public actor HookServer: HookServerProtocol {
             path.removeLast()
         }
 
+        var localClient = true
         var contentLength: Int?
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if name == "origin" || (name == "host" && !["localhost", "127.0.0.1"].contains(
+                value.lowercased().components(separatedBy: ":")[0]
+            )) { localClient = false }
             if name == "content-length" {
                 contentLength = Int(value)
             }
@@ -268,7 +455,8 @@ public actor HookServer: HookServerProtocol {
             }
         }
 
-        return (method: method, path: path, body: body)
+        return Request(method: method, path: path, body: body,
+                       query: URLComponents(string: parts[1])?.queryItems ?? [], localClient: localClient)
     }
 
     public static func httpResponse(status: Int, reason: String, json: String) -> Data {

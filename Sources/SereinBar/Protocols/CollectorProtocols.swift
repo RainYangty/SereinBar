@@ -7,58 +7,6 @@
 
 import Foundation
 
-// MARK: - AgentTokenTotals
-
-public struct AgentTokenTotals: Equatable, Sendable {
-    public var tokensIn: Int
-    public var tokensOut: Int
-
-    public init(tokensIn: Int = 0, tokensOut: Int = 0) {
-        self.tokensIn = tokensIn
-        self.tokensOut = tokensOut
-    }
-
-    public var total: Int { tokensIn + tokensOut }
-}
-
-// MARK: - MagpieSnapshot
-
-public struct MagpieSnapshot: Equatable, Sendable {
-    public var totalTokensToday: Int? = nil
-    public var online: Bool
-    /// Model configured for each agent according to Magpie, e.g. [.claudeCode: "claude-sonnet-4"].
-    public var configuredModels: [AgentKind: String]
-    public var quotas: [MagpieQuotaSummary]
-    public var recentEvents: [MagpieUsageEvent]
-    public var tokensByAgent: [AgentKind: AgentTokenTotals]
-    public var lastEventByAgent: [AgentKind: MagpieUsageEvent]
-
-    public init(
-        online: Bool = false,
-        configuredModels: [AgentKind: String] = [:],
-        quotas: [MagpieQuotaSummary] = [],
-        recentEvents: [MagpieUsageEvent] = [],
-        tokensByAgent: [AgentKind: AgentTokenTotals] = [:],
-        lastEventByAgent: [AgentKind: MagpieUsageEvent] = [:]
-    ) {
-        self.online = online
-        self.configuredModels = configuredModels
-        self.quotas = quotas
-        self.recentEvents = recentEvents
-        self.tokensByAgent = tokensByAgent
-        self.lastEventByAgent = lastEventByAgent
-    }
-
-    public static let empty = MagpieSnapshot(
-        online: false,
-        configuredModels: [:],
-        quotas: [],
-        recentEvents: [],
-        tokensByAgent: [:],
-        lastEventByAgent: [:]
-    )
-}
-
 // MARK: - ProcessAgentObservation
 
 public struct ProcessAgentObservation: Codable, Equatable, Sendable {
@@ -107,7 +55,10 @@ public struct HookEventRecord: Codable, Equatable, Sendable {
     public var kind: AgentKind
     public var sessionId: String?
     public var parentKind: AgentKind?
+    public var dispatchTaskId: String? = nil
+    public var sessionTitle: String? = nil
     public var parentSessionId: String?
+    public var parentSessionTitle: String? = nil
     public var state: AgentRunState
     public var projectPath: String?
     public var toolName: String?
@@ -127,12 +78,18 @@ public struct HookEventRecord: Codable, Equatable, Sendable {
         isSubagent: Bool = false,
         sessionId: String? = nil,
         parentKind: AgentKind? = nil,
-        parentSessionId: String? = nil
+        parentSessionId: String? = nil,
+        parentSessionTitle: String? = nil,
+        sessionTitle: String? = nil,
+        dispatchTaskId: String? = nil
     ) {
         self.kind = kind
         self.sessionId = sessionId
         self.parentKind = parentKind
+        self.dispatchTaskId = dispatchTaskId
+        self.sessionTitle = sessionTitle
         self.parentSessionId = parentSessionId
+        self.parentSessionTitle = parentSessionTitle
         self.state = state
         self.projectPath = projectPath
         self.toolName = toolName
@@ -144,10 +101,6 @@ public struct HookEventRecord: Codable, Equatable, Sendable {
 }
 
 // MARK: - Collector Protocols
-
-public protocol MagpieCollectorProtocol: Sendable {
-    func collect() async -> MagpieSnapshot
-}
 
 public protocol ProcessProbeProtocol: Sendable {
     func probe() async -> [ProcessAgentObservation]
@@ -163,10 +116,18 @@ public protocol HookServerProtocol: Sendable {
 
 public protocol StatusMerging: Sendable {
     func merge(
-        magpie: MagpieSnapshot,
         processes: [ProcessAgentObservation],
         hooks: [HookEventRecord],
         now: Date,
-        hookOnly: Bool
+        hookOnly: Bool,
+        dispatchedTasks: [DispatchTaskRecord]
     ) -> DashboardSnapshot
+}
+
+public extension StatusMerging {
+    func merge(
+        processes: [ProcessAgentObservation], hooks: [HookEventRecord], now: Date, hookOnly: Bool
+    ) -> DashboardSnapshot {
+        merge(processes: processes, hooks: hooks, now: now, hookOnly: hookOnly, dispatchedTasks: [])
+    }
 }

@@ -9,7 +9,6 @@ final class LivelyStatusCopyTests: XCTestCase {
             XCTAssertFalse(copy.phrase.isEmpty, state.rawValue)
             XCTAssertNil(copy.metadata)
             item.lastActiveAt = Date()
-            item.tokensInToday += 10
             XCTAssertEqual(copy, LivelyStatusCopy(item))
         }
     }

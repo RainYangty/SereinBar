@@ -388,7 +388,6 @@ public enum AgentRunState: String, Codable, Sendable, Hashable, CaseIterable {
 
 public enum StatusSource: String, Codable, Sendable, Hashable {
     case hook = "hook"
-    case magpie = "magpie"
     case process = "process"
     case merged = "merged"
 }
@@ -416,6 +415,20 @@ extension KeyedDecodingContainer {
     }
 }
 
+@propertyWrapper
+public struct ChildAgents: Codable, Equatable, Sendable {
+    public var wrappedValue: [AgentStatusItem]
+    public init(wrappedValue: [AgentStatusItem]) { self.wrappedValue = wrappedValue }
+    public init(from decoder: Decoder) throws { wrappedValue = try [AgentStatusItem](from: decoder) }
+    public func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: ChildAgents.Type, forKey key: Key) throws -> ChildAgents {
+        try decodeIfPresent(type, forKey: key) ?? ChildAgents(wrappedValue: [])
+    }
+}
+
 // MARK: - AgentStatusItem
 
 public struct AgentStatusItem: Identifiable, Codable, Equatable, Sendable {
@@ -429,10 +442,12 @@ public struct AgentStatusItem: Identifiable, Codable, Equatable, Sendable {
     public var pid: Int32?
     public var cpuPercent: Double?
     public var memoryMB: Double?
-    public var tokensInToday: Int
-    public var tokensOutToday: Int
     public var lastActiveAt: Date?
     public var source: StatusSource
+    public var sessionTitle: String? = nil
+    @ChildAgents public var childAgents: [AgentStatusItem] = []
+    public var dispatchTaskId: String? = nil
+    public var startedAt: Date? = nil
     @DefaultFalse public var isSubagent: Bool
 
     public init(
@@ -446,11 +461,13 @@ public struct AgentStatusItem: Identifiable, Codable, Equatable, Sendable {
         pid: Int32? = nil,
         cpuPercent: Double? = nil,
         memoryMB: Double? = nil,
-        tokensInToday: Int = 0,
-        tokensOutToday: Int = 0,
         lastActiveAt: Date? = nil,
         source: StatusSource = .merged,
-        isSubagent: Bool = false
+        isSubagent: Bool = false,
+        sessionTitle: String? = nil,
+        childAgents: [AgentStatusItem] = [],
+        dispatchTaskId: String? = nil,
+        startedAt: Date? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -462,107 +479,70 @@ public struct AgentStatusItem: Identifiable, Codable, Equatable, Sendable {
         self.pid = pid
         self.cpuPercent = cpuPercent
         self.memoryMB = memoryMB
-        self.tokensInToday = tokensInToday
-        self.tokensOutToday = tokensOutToday
         self.lastActiveAt = lastActiveAt
         self.source = source
+        self.sessionTitle = sessionTitle
+        self.childAgents = childAgents
+        self.dispatchTaskId = dispatchTaskId
+        self.startedAt = startedAt
         self.isSubagent = isSubagent
     }
-}
 
-// MARK: - QuotaWindow
+    public struct SessionBadge: Equatable, Sendable {
+        public let text: String
+        public let isMonospacedFallback: Bool
 
-public struct QuotaWindow: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public var name: String
-    public var used: Double?
-    public var resetsAt: String?
-    public var display: String?
-
-    public init(
-        id: String,
-        name: String,
-        used: Double? = nil,
-        resetsAt: String? = nil,
-        display: String? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.used = used
-        self.resetsAt = resetsAt
-        self.display = display
+        public init(text: String, isMonospacedFallback: Bool = false) {
+            self.text = text
+            self.isMonospacedFallback = isMonospacedFallback
+        }
     }
-}
 
-// MARK: - MagpieQuotaSummary
-
-public struct MagpieQuotaSummary: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public var provider: String
-    public var accountName: String
-    public var plan: String?
-    public var balanceText: String?
-    public var windows: [QuotaWindow]
-    public var updatedAt: Date?
-
-    public init(
-        id: String,
-        provider: String,
-        accountName: String,
-        plan: String? = nil,
-        balanceText: String? = nil,
-        windows: [QuotaWindow] = [],
-        updatedAt: Date? = nil
-    ) {
-        self.id = id
-        self.provider = provider
-        self.accountName = accountName
-        self.plan = plan
-        self.balanceText = balanceText
-        self.windows = windows
-        self.updatedAt = updatedAt
+    public var shortSessionIdentifier: String {
+        let prefix = "\(kind.rawValue):"
+        let raw = id.dropFirst(id.hasPrefix(prefix) ? prefix.count : 0)
+        return String(raw.suffix(8))
     }
-}
 
-// MARK: - MagpieUsageEvent
+    public var projectDisplayName: String? {
+        guard let path = projectPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty, path != "/" else { return nil }
+        let name = URL(fileURLWithPath: path).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
 
-public struct MagpieUsageEvent: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public var timestamp: Date
-    public var agent: String
-    public var provider: String
-    public var model: String
-    public var tokensIn: Int
-    public var tokensOut: Int
-    public var cacheRead: Int
-    public var latencyMs: Int
-    public var statusCode: Int
-    public var error: String?
+    public var normalizedSessionTitle: String? {
+        guard let title = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        return title
+    }
 
-    public init(
-        id: String,
-        timestamp: Date,
-        agent: String,
-        provider: String,
-        model: String,
-        tokensIn: Int = 0,
-        tokensOut: Int = 0,
-        cacheRead: Int = 0,
-        latencyMs: Int = 0,
-        statusCode: Int = 200,
-        error: String? = nil
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.agent = agent
-        self.provider = provider
-        self.model = model
-        self.tokensIn = tokensIn
-        self.tokensOut = tokensOut
-        self.cacheRead = cacheRead
-        self.latencyMs = latencyMs
-        self.statusCode = statusCode
-        self.error = error
+    public static func sessionBadges(for agents: [AgentStatusItem]) -> [String: SessionBadge] {
+        var badges: [String: SessionBadge] = [:]
+        for group in Dictionary(grouping: agents, by: \.kind).values {
+            var titles: [String: Int] = [:]
+            var labels: [String: Int] = [:]
+            for item in group {
+                let title = item.normalizedSessionTitle
+                if let title { titles[title.lowercased(), default: 0] += 1 }
+                if let label = title ?? item.projectDisplayName {
+                    labels[label.lowercased(), default: 0] += 1
+                }
+            }
+            for item in group {
+                if let title = item.normalizedSessionTitle {
+                    let duplicate = titles[title.lowercased(), default: 0] > 1
+                    badges[item.id] = SessionBadge(text: duplicate ? "\(title) · \(item.shortSessionIdentifier.suffix(4))" : title)
+                } else if group.count > 1 {
+                    if let name = item.projectDisplayName, labels[name.lowercased()] == 1 {
+                        badges[item.id] = SessionBadge(text: name)
+                    } else {
+                        badges[item.id] = SessionBadge(text: item.shortSessionIdentifier, isMonospacedFallback: true)
+                    }
+                }
+            }
+        }
+        return badges
     }
 }
 
@@ -577,7 +557,11 @@ public struct HookEventPayload: Codable, Equatable, Sendable {
     public var sessionId: String?
     public var parentAgent: String?
     public var parentSessionId: String?
+    public var parentSessionTitle: String? = nil
     public var timestamp: Date?
+    public var sessionTitle: String?
+    public var dispatchTaskId: String? = nil
+    @DefaultFalse public var sessionTitleFallback: Bool
     @DefaultFalse public var isSubagent: Bool
 
     public init(
@@ -590,7 +574,11 @@ public struct HookEventPayload: Codable, Equatable, Sendable {
         timestamp: Date? = nil,
         isSubagent: Bool = false,
         parentAgent: String? = nil,
-        parentSessionId: String? = nil
+        parentSessionId: String? = nil,
+        parentSessionTitle: String? = nil,
+        sessionTitle: String? = nil,
+        sessionTitleFallback: Bool = false,
+        dispatchTaskId: String? = nil
     ) {
         self.agent = agent
         self.state = state
@@ -600,8 +588,44 @@ public struct HookEventPayload: Codable, Equatable, Sendable {
         self.sessionId = sessionId
         self.parentAgent = parentAgent
         self.parentSessionId = parentSessionId
+        self.parentSessionTitle = parentSessionTitle
         self.timestamp = timestamp
         self.isSubagent = isSubagent
+        self.sessionTitle = sessionTitle
+        self.sessionTitleFallback = sessionTitleFallback
+        self.dispatchTaskId = dispatchTaskId
+    }
+
+    private enum Alias: String, CodingKey {
+        case session_title, taskTitle, task_title, conversationTitle, conversation_title
+        case threadName, thread_name, title, session_title_fallback, dispatch_task_id
+        case parent_session_title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let aliases = try decoder.container(keyedBy: Alias.self)
+        agent = try fields.decode(String.self, forKey: .agent)
+        dispatchTaskId = try fields.decodeIfPresent(String.self, forKey: .dispatchTaskId)
+            ?? aliases.decodeIfPresent(String.self, forKey: .dispatch_task_id)
+        state = try fields.decode(String.self, forKey: .state)
+        projectPath = try fields.decodeIfPresent(String.self, forKey: .projectPath)
+        toolName = try fields.decodeIfPresent(String.self, forKey: .toolName)
+        detail = try fields.decodeIfPresent(String.self, forKey: .detail)
+        sessionId = try fields.decodeIfPresent(String.self, forKey: .sessionId)
+        parentAgent = try fields.decodeIfPresent(String.self, forKey: .parentAgent)
+        parentSessionId = try fields.decodeIfPresent(String.self, forKey: .parentSessionId)
+        parentSessionTitle = try fields.decodeIfPresent(String.self, forKey: .parentSessionTitle)
+            ?? aliases.decodeIfPresent(String.self, forKey: .parent_session_title)
+        timestamp = try fields.decodeIfPresent(Date.self, forKey: .timestamp)
+        _isSubagent = try fields.decode(DefaultFalse.self, forKey: .isSubagent)
+        sessionTitle = try fields.decodeIfPresent(String.self, forKey: .sessionTitle)
+        for key in [Alias.session_title, .taskTitle, .task_title, .conversationTitle,
+                    .conversation_title, .threadName, .thread_name, .title] where sessionTitle == nil {
+            sessionTitle = try? aliases.decode(String.self, forKey: key)
+        }
+        sessionTitleFallback = try fields.decodeIfPresent(Bool.self, forKey: .sessionTitleFallback)
+            ?? aliases.decodeIfPresent(Bool.self, forKey: .session_title_fallback) ?? false
     }
 }
 
@@ -627,56 +651,24 @@ public extension AgentRunState {
 
 public struct DashboardSnapshot: Equatable, Sendable {
     public var agents: [AgentStatusItem]
-    public var quotas: [MagpieQuotaSummary]
-    public var recentEvents: [MagpieUsageEvent]
-    public var totalTokensToday: Int
     public var activeCount: Int
     public var waitingCount: Int
     public var errorCount: Int
-    public var magpieOnline: Bool
     public var lastUpdatedAt: Date
-    /// True when any quota window has <= 5% remaining.
-    public var lowQuotaWarning: Bool
-    /// Smallest remaining percentage across all quota windows (0...100), if any.
-    public var lowestRemainingPercent: Double?
 
     public init(
         agents: [AgentStatusItem] = [],
-        quotas: [MagpieQuotaSummary] = [],
-        recentEvents: [MagpieUsageEvent] = [],
-        totalTokensToday: Int = 0,
         activeCount: Int = 0,
         waitingCount: Int = 0,
         errorCount: Int = 0,
-        magpieOnline: Bool = false,
-        lastUpdatedAt: Date = Date(),
-        lowQuotaWarning: Bool = false,
-        lowestRemainingPercent: Double? = nil
+        lastUpdatedAt: Date = Date()
     ) {
         self.agents = agents
-        self.quotas = quotas
-        self.recentEvents = recentEvents
-        self.totalTokensToday = totalTokensToday
         self.activeCount = activeCount
         self.waitingCount = waitingCount
         self.errorCount = errorCount
-        self.magpieOnline = magpieOnline
         self.lastUpdatedAt = lastUpdatedAt
-        self.lowQuotaWarning = lowQuotaWarning
-        self.lowestRemainingPercent = lowestRemainingPercent
     }
 
-    public static let empty = DashboardSnapshot(
-        agents: [],
-        quotas: [],
-        recentEvents: [],
-        totalTokensToday: 0,
-        activeCount: 0,
-        waitingCount: 0,
-        errorCount: 0,
-        magpieOnline: false,
-        lastUpdatedAt: Date(timeIntervalSince1970: 0),
-        lowQuotaWarning: false,
-        lowestRemainingPercent: nil
-    )
+    public static let empty = DashboardSnapshot(lastUpdatedAt: Date(timeIntervalSince1970: 0))
 }

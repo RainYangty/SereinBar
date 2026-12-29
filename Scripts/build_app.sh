@@ -87,6 +87,19 @@ cp "$PLUGIN_SRC/hooks.json" "${PLUGIN_RES}/hooks.json"
 cp "$PLUGIN_SRC/assets/logo.svg" "${PLUGIN_RES}/assets/logo.svg"
 cp "$PLUGIN_SRC/scripts/report_status.py" "${PLUGIN_RES}/scripts/report_status.py"
 chmod +x "${PLUGIN_RES}/scripts/report_status.py"
+for optional_script in serein_dispatch.py serein_mcp.py; do
+    if [[ -f "$PLUGIN_SRC/scripts/${optional_script}" ]]; then
+        cp "$PLUGIN_SRC/scripts/${optional_script}" "${PLUGIN_RES}/scripts/${optional_script}"
+        chmod +x "${PLUGIN_RES}/scripts/${optional_script}"
+    fi
+done
+if [[ -f "$PLUGIN_SRC/mcp_config.json" ]]; then
+    cp "$PLUGIN_SRC/mcp_config.json" "${PLUGIN_RES}/mcp_config.json"
+fi
+if [[ -f "$PLUGIN_SRC/skills/serein-dispatch/SKILL.md" ]]; then
+    mkdir -p "${PLUGIN_RES}/skills/serein-dispatch"
+    cp "$PLUGIN_SRC/skills/serein-dispatch/SKILL.md" "${PLUGIN_RES}/skills/serein-dispatch/SKILL.md"
+fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

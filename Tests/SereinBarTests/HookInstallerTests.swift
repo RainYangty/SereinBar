@@ -757,6 +757,8 @@ final class HookInstallerTests: XCTestCase {
             "fetch(",
             "AbortController",
             "session.status", "session.idle", "session.error",
+            "session.created", "session.updated", "sessionTitle: titleFor(extra.sessionId)",
+            "rememberTitle(info.id || sessionId, info.title)", "client?.session?.get?.",
             "tool.execute.before", "tool.execute.after",
             "permission.asked", "permission.updated", "permission.replied",
             "\"permission.ask\"",

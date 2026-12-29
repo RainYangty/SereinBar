@@ -303,41 +303,6 @@ public struct MiniEqualizerView: View {
     }
 }
 
-// MARK: - TokenFormatter
-
-public enum TokenFormatter {
-    /// Formats token counts compactly: `840`, `12.4K`, `1.2M`, `3.1B`.
-    public static func format(_ count: Int) -> String {
-        let value = Double(count)
-        let sign = count < 0 ? "-" : ""
-        let magnitude = abs(value)
-
-        func trimmed(_ number: Double) -> String {
-            let rounded = (number * 10).rounded() / 10
-            if rounded == rounded.rounded() {
-                return String(format: "%.0f", rounded)
-            }
-            return String(format: "%.1f", rounded)
-        }
-
-        switch magnitude {
-        case 1_000_000_000...:
-            return sign + trimmed(magnitude / 1_000_000_000) + "B"
-        case 1_000_000...:
-            return sign + trimmed(magnitude / 1_000_000) + "M"
-        case 1_000...:
-            return sign + trimmed(magnitude / 1_000) + "K"
-        default:
-            return sign + String(format: "%.0f", magnitude)
-        }
-    }
-
-    /// Abbreviated input / output pair, e.g. `↑1.2K ↓340`.
-    public static func pair(input: Int, output: Int) -> String {
-        "↑\(format(input)) ↓\(format(output))"
-    }
-}
-
 // MARK: - Shared glass card styling
 
 public struct GlassCardModifier: ViewModifier {
@@ -391,20 +356,6 @@ public extension View {
         tint: Color = .white
     ) -> some View {
         modifier(GlassCardModifier(cornerRadius: cornerRadius, highlighted: highlighted, tint: tint))
-    }
-}
-
-// MARK: - PercentFormatter
-
-public enum PercentFormatter {
-    /// Formats a 0...100 remaining percentage as `4%` or `4.5%`.
-    public static func remaining(_ value: Double?) -> String {
-        guard let value else { return "—" }
-        let rounded = (value * 10).rounded() / 10
-        if rounded == rounded.rounded() {
-            return String(format: "%.0f%%", rounded)
-        }
-        return String(format: "%.1f%%", rounded)
     }
 }
 
@@ -1098,7 +1049,6 @@ public enum MenuBarRingRenderer {
 
     public static func image(
         agents: [AgentStatusItem],
-        lowQuotaWarning: Bool,
         time: TimeInterval = Date.timeIntervalSinceReferenceDate
     ) -> NSImage {
         let agents = Array(agents.prefix(3))
@@ -1131,11 +1081,8 @@ public enum MenuBarRingRenderer {
             }
 
             guard let frame else {
-                let idle = lowQuotaWarning ? NSColor(calibratedRed: 1, green: 0.8, blue: 0, alpha: 1)
-                                           : NSColor.labelColor
-                let alpha = lowQuotaWarning ? 0.75 + 0.25 * sin(time * 3) : 0.32
                 drawArc(MenuBarRingView.outerArc(index: 0, count: 0),
-                        color: idle.withAlphaComponent(alpha), lineWidth: 2.1)
+                        color: NSColor.labelColor.withAlphaComponent(0.32), lineWidth: 2.1)
                 drawSFSymbol("sparkles", in: CGRect(x: center.x - 6.75, y: center.y - 6.75,
                                                       width: 13.5, height: 13.5),
                               color: NSColor.labelColor.withAlphaComponent(0.65), context: context)
@@ -1283,10 +1230,9 @@ public struct MenuBarRingView: View {
 
     public var body: some View {
         let agents = appState.displayedRingAgents
-        let warning = appState.snapshot.lowQuotaWarning
         TimelineView(.animation(minimumInterval: MenuBarRingRenderer.frameInterval,
-                                paused: agents.isEmpty && !warning)) { tick in
-            Image(nsImage: MenuBarRingRenderer.image(agents: agents, lowQuotaWarning: warning,
+                                paused: agents.isEmpty)) { tick in
+            Image(nsImage: MenuBarRingRenderer.image(agents: agents,
                                                      time: tick.date.timeIntervalSinceReferenceDate))
                 .fixedSize()
         }

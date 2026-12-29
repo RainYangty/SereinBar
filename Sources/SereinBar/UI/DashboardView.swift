@@ -43,7 +43,7 @@ private struct ConsoleHeightReporter: View, Animatable {
 
 @MainActor
 public struct DashboardView: View {
-    private static let contentWidth: CGFloat = 316
+    static let contentWidth: CGFloat = 316
     private static let outerPadding: CGFloat = 8
     static let panelWidth = contentWidth + 2 * outerPadding
 
@@ -54,10 +54,18 @@ public struct DashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var morphNS
     @State private var agentsExpanded = true
+    @State private var expandedParentIDs: Set<String> = []
 
     @State private var mode: ConsoleMode = .agents
     @State private var copiedKey: String?
     @State private var manualCopyExpanded = false
+    @State private var dispatchSettingsExpanded = false
+    @State private var hooksSettingsExpanded = false
+
+    init(appState: AppState, initialMode: ConsoleMode) {
+        self.init(appState: appState)
+        _mode = State(initialValue: initialMode)
+    }
 
     public init(
         appState: AppState,
@@ -74,11 +82,6 @@ public struct DashboardView: View {
 
     public var body: some View {
         VStack(spacing: 8) {
-            if appState.snapshot.lowQuotaWarning {
-                lowQuotaCapsule
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
             switch mode {
             case .agents:
                 updateBanner
@@ -97,6 +100,11 @@ public struct DashboardView: View {
                 ConsoleHeightReporter(height: proxy.size.height)
             }
         )
+        .onChange(of: appState.displayedRingAgents.map { "\($0.id):\($0.childAgents.count)" }) {
+            expandedParentIDs.formIntersection(
+                appState.displayedRingAgents.filter { !$0.childAgents.isEmpty }.map(\.id)
+            )
+        }
         .onPreferenceChange(ConsoleHeightKey.self) { height in
             guard height > 0 else { return }
             MainActor.assumeIsolated {
@@ -109,34 +117,6 @@ public struct DashboardView: View {
     private func setExpanded(_ expanded: Bool) {
         withAnimation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.82)) {
             agentsExpanded = expanded
-        }
-    }
-
-    // MARK: Low-quota capsule
-
-    private var lowQuotaCapsule: some View {
-        LiquidGlassCapsule(
-            height: 50,
-            tint: Color(hex: "#FFCC00"),
-            contentPadding: EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 14)
-        ) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(Color.orange.opacity(0.22))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(Color.primary)
-                }
-
-                Text("额度预警 · 剩余仅 \(PercentFormatter.remaining(appState.snapshot.lowestRemainingPercent))")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 0)
-            }
         }
     }
 
@@ -165,11 +145,12 @@ public struct DashboardView: View {
                         Text("全员摸鱼中")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color.primary)
-                        let snapshot = appState.snapshot
-                        let connection = snapshot.magpieOnline ? "Magpie 已连接" : "Magpie 离线"
+                        let listening = appState.hookServerRunning
                         ConsoleSubtitle(
-                            color: snapshot.magpieOnline ? .green : .gray,
-                            text: "LOLLYGAGGING · \(connection) · 今日 \(TokenFormatter.format(snapshot.totalTokensToday)) tok"
+                            color: listening ? .green : .gray,
+                            text: listening
+                                ? "LOLLYGAGGING · 本地监听中 · 127.0.0.1:\(appState.hookPort)"
+                                : "LOLLYGAGGING · 监听服务未启动"
                         )
                     }
                     Spacer(minLength: 0)
@@ -188,15 +169,29 @@ public struct DashboardView: View {
         }
     }
 
+    private func toggleChildren(for agentID: String) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84)) {
+            expandedParentIDs.formSymmetricDifference([agentID])
+        }
+    }
+
     private func agentCards(_ agents: [AgentStatusItem], expanded: Bool) -> some View {
-        let counts = Dictionary(grouping: agents, by: \.kind).mapValues(\.count)
+        let badges = AgentStatusItem.sessionBadges(for: agents)
         return ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
-            AgentGlassCapsule(item: agent, showSession: counts[agent.kind, default: 0] > 1,
-                              expanded: expanded, isAnimating: appState.isConsoleVisible, morphNS: morphNS) {
+            Group {
                 if expanded {
-                    appState.activateAgent(agent)
+                    AgentFamilyStack(
+                        agent: agent, badge: badges[agent.id], isAnimating: appState.isConsoleVisible,
+                        morphNS: morphNS, childrenExpanded: expandedParentIDs.contains(agent.id),
+                        onToggleChildren: { toggleChildren(for: agent.id) },
+                        onActivate: { appState.activateAgent($0) },
+                        onCancel: { appState.cancelDispatchTask(id: $0) }
+                    )
                 } else {
-                    setExpanded(true)
+                    AgentGlassCapsule(item: agent, sessionBadge: badges[agent.id], expanded: false,
+                                      isAnimating: appState.isConsoleVisible, morphNS: morphNS) {
+                        setExpanded(true)
+                    }
                 }
             }
             .transaction { transaction in
@@ -209,116 +204,262 @@ public struct DashboardView: View {
         }
     }
 
-    private var hooksQuickCopyCapsule: some View {
-        let detected = appState.detectedHookTargets
+    private func countPill(_ label: String, dot: Color? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let dot { Circle().fill(dot).frame(width: 5, height: 5) }
+            Text(label)
+                .font(.system(size: dot == nil ? 9.5 : 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(dot == nil ? Color.secondary : Color.primary)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(Color.primary.opacity(colorScheme == .light ? 0.08 : 0.12), in: Capsule())
+        .fixedSize()
+    }
 
+    private func settingsCard<Content: View>(
+        _ title: String, expanded: Binding<Bool>, active: Int, total: Int,
+        warning: Bool = false, mcp: String? = nil, @ViewBuilder content: () -> Content
+    ) -> some View {
+        let padding: CGFloat = expanded.wrappedValue ? 12 : 11
+        let dot = warning ? Color(hex: "#FF9F0A") : (active > 0 ? Color(hex: "#22C55E") : Color.secondary)
         return LiquidGlassCapsule(
             cornerRadius: 28,
-            contentPadding: EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 12)
+            contentPadding: EdgeInsets(top: padding, leading: 14, bottom: padding, trailing: 12)
         ) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Hook / 插件导入")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                    Text("已检测 \(detected.count)")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(colorScheme == .light ? 0.08 : 0.12)))
-                        .fixedSize()
-                    Spacer(minLength: 0)
-                    Button {
-                        appState.installAllHooks()
-                    } label: {
-                        Text("全部导入")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.accentColor.opacity(detected.isEmpty ? 0.06 : 0.16)))
-                            .overlay(Capsule().strokeBorder(
-                                Color.accentColor.opacity(detected.isEmpty ? 0.14 : 0.30),
-                                lineWidth: 0.8
-                            ))
-                            .contentShape(Capsule())
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) {
+                        expanded.wrappedValue.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .disabled(detected.isEmpty)
-                    .opacity(detected.isEmpty ? 0.55 : 1)
-                    .help("一键导入已检测到的本地 Agent Hook / 插件")
-                }
-
-                if detected.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.secondary)
-                        Text("未检测到可自动导入的本地 Agent")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 4)
-                } else {
-                    ForEach(detected) { target in
-                        hookTargetRow(target)
-                    }
-                }
-
-                if let message = appState.hookActionMessage {
-                    HStack(spacing: 5) {
-                        Image(systemName: appState.hookActionIsError
-                              ? "exclamationmark.circle.fill"
-                              : "checkmark.circle.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(appState.hookActionIsError ? Color(hex: "#FF453A") : Color(hex: "#22C55E"))
-                        Text(message)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.primary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
-                    .transition(.opacity)
-                }
-
-                DisclosureGroup(isExpanded: $manualCopyExpanded) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        hookRow(
-                            key: "claude",
-                            kind: .claudeCode,
-                            title: "Claude Code",
-                            snippet: HookInstaller.claudeSnippet(port: appState.hookPort)
-                        )
-                        hookRow(
-                            key: "codex",
-                            kind: .codex,
-                            title: "Codex",
-                            snippet: HookInstaller.codexSnippet(port: appState.hookPort)
-                        )
-                        hookRow(
-                            key: "curl",
-                            kind: nil,
-                            title: "Test curl · 等待确认",
-                            snippet: HookInstaller.testCurlCommand(port: appState.hookPort)
-                        )
-                        hookRow(
-                            key: "curlRunning",
-                            kind: nil,
-                            title: "Test curl · 运行中",
-                            snippet: runningTestCurl
-                        )
-                    }
-                    .padding(.top, 4)
                 } label: {
-                    Text("手动复制 / 测试命令")
+                    HStack(spacing: 6) {
+                        Text(title).font(.system(size: 13, weight: .semibold))
+                        countPill("\(active)/\(total)", dot: dot)
+                        if let mcp { countPill("MCP \(mcp)") }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.secondary)
+                            .rotationEffect(.degrees(expanded.wrappedValue ? 180 : 0))
+                    }
+                    .frame(minHeight: 22)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if expanded.wrappedValue {
+                    VStack(alignment: .leading, spacing: 8) { content() }
+                        .transition(.opacity)
+                }
+            }
+            .foregroundStyle(Color.primary)
+        }
+    }
+
+    private func importAllButton(empty: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("全部导入")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Color.accentColor.opacity(empty ? 0.06 : 0.16), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(empty ? 0.14 : 0.30), lineWidth: 0.8))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(empty)
+        .opacity(empty ? 0.55 : 1)
+    }
+
+    private var dispatchSettingsCapsule: some View {
+        let installed = appState.dispatchProfiles.filter(\.installed)
+        let detected = appState.detectedMCPTargets
+        let count = detected.filter { appState.mcpStatuses[$0]?.installed == true }.count
+        let summary = "\(count)/\(detected.count)"
+        return settingsCard("Agent 转发调度", expanded: $dispatchSettingsExpanded,
+                            active: installed.filter(\.enabled).count, total: installed.count,
+                            mcp: detected.isEmpty ? nil : summary) {
+            Text("唤起本机已登录 Agent，无需额外 API Key")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.secondary)
+                .lineLimit(1)
+            if installed.isEmpty {
+                Text("未检测到可唤起的本地 Agent CLI")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.secondary)
+            } else {
+                ForEach(installed) { profile in
+                    HStack(spacing: 8) {
+                        AgentBrandIcon(kind: profile.kind, size: 17)
+                        Text(profile.displayName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Toggle(profile.displayName, isOn: Binding(
+                            get: { profile.enabled },
+                            set: { appState.setDispatchAgentEnabled($0, slug: profile.slug) }
+                        ))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    }
+                    .help(profile.executablePath ?? profile.slug)
+                }
+            }
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+            HStack(spacing: 6) {
+                Text("MCP 调度导入").font(.system(size: 11.5, weight: .semibold))
+                countPill(summary)
+                Spacer(minLength: 0)
+                importAllButton(empty: detected.isEmpty) { appState.installAllMCP() }
+                    .help("一键导入 MCP 调度配置")
+            }
+            if detected.isEmpty {
+                Text("未检测到可自动导入 MCP 的本地 Agent")
+                    .font(.system(size: 11)).foregroundStyle(Color.secondary)
+            } else {
+                ForEach(detected) { target in mcpTargetRow(target) }
+            }
+            HStack(spacing: 8) {
+                Button { appState.installDispatchTools() } label: {
+                    HStack(spacing: 5) {
+                        if appState.dispatchCLIInstalled {
+                            Circle().fill(Color(hex: "#22C55E")).frame(width: 6, height: 6)
+                        }
+                        Text(appState.dispatchCLIInstalled ? "更新 CLI" : "安装 CLI")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 26)
+                    .background(Color.primary.opacity(0.09), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .help("安装 ~/.local/bin/serein-dispatch 与共享脚本")
+                Button { copyToPasteboard(appState.mcpConfigSnippet, key: "dispatch-mcp") } label: {
+                    Text(copiedKey == "dispatch-mcp" ? "已复制 MCP" : "复制 MCP 配置")
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .help("复制可粘贴到 Claude / Codex / Cursor / OpenCode 的 MCP 配置")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .semibold))
+            if let message = appState.dispatchActionMessage {
+                let failed = appState.dispatchActionIsError
+                HStack(spacing: 5) {
+                    Image(systemName: failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(Color(hex: failed ? "#FF3B30" : "#22C55E"))
+                    Text(message).foregroundStyle(Color.primary).lineLimit(2)
+                }
+                .font(.system(size: 10.5, weight: .medium))
+            }
+        }
+    }
+
+    private func mcpTargetRow(_ target: MCPDispatchTarget) -> some View {
+        let status = appState.mcpStatuses[target]
+        let installed = status?.installed == true
+        return HStack(spacing: 6) {
+            AgentBrandIcon(kind: target.agentKind, size: 17)
+            Text(target.displayName).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+            Spacer(minLength: 0)
+            Circle().fill(installed ? Color(hex: "#22C55E") : Color.secondary).frame(width: 5, height: 5)
+            Text(installed ? "已接入" : "未接入").foregroundStyle(Color.primary)
+            Button { appState.installMCP(for: target) } label: {
+                Text(installed ? "更新" : "导入")
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            if installed {
+                Button { appState.uninstallMCP(for: target) } label: {
+                    Image(systemName: "xmark.circle").font(.system(size: 12)).foregroundStyle(Color.secondary)
+                }
+                .help("移除 \(target.displayName) MCP 调度配置")
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 10.5, weight: .medium))
+        .help(status?.configPath ?? target.displayName)
+    }
+
+    private var hooksQuickCopyCapsule: some View {
+        let detected = appState.detectedHookTargets
+        let installed = detected.compactMap { appState.hookStatuses[$0] }.filter(\.installed)
+        return settingsCard("Hook / 插件导入", expanded: $hooksSettingsExpanded,
+                            active: installed.count, total: detected.count,
+                            warning: installed.contains { $0.warningLabel != nil }) {
+            HStack {
+                Text("已检测 \(detected.count) 个本地 Agent")
+                    .font(.system(size: 10.5)).foregroundStyle(Color.secondary)
+                Spacer(minLength: 0)
+                importAllButton(empty: detected.isEmpty) { appState.installAllHooks() }
+                    .help("一键导入已检测到的本地 Agent Hook / 插件")
+            }
+            if detected.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    Text("未检测到可自动导入的本地 Agent")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.secondary)
+                    Spacer(minLength: 0)
                 }
-                .tint(Color.secondary)
+                .padding(.vertical, 4)
+            } else {
+                ForEach(detected) { target in
+                    hookTargetRow(target)
+                }
             }
+
+            if let message = appState.hookActionMessage {
+                HStack(spacing: 5) {
+                    Image(systemName: appState.hookActionIsError
+                          ? "exclamationmark.circle.fill"
+                          : "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(appState.hookActionIsError ? Color(hex: "#FF453A") : Color(hex: "#22C55E"))
+                    Text(message)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .transition(.opacity)
+            }
+
+            DisclosureGroup(isExpanded: $manualCopyExpanded) {
+                VStack(alignment: .leading, spacing: 4) {
+                    hookRow(
+                        key: "claude",
+                        kind: .claudeCode,
+                        title: "Claude Code",
+                        snippet: HookInstaller.claudeSnippet(port: appState.hookPort)
+                    )
+                    hookRow(
+                        key: "codex",
+                        kind: .codex,
+                        title: "Codex",
+                        snippet: HookInstaller.codexSnippet(port: appState.hookPort)
+                    )
+                    hookRow(
+                        key: "curl",
+                        kind: nil,
+                        title: "Test curl · 等待确认",
+                        snippet: HookInstaller.testCurlCommand(port: appState.hookPort)
+                    )
+                    hookRow(
+                        key: "curlRunning",
+                        kind: nil,
+                        title: "Test curl · 运行中",
+                        snippet: runningTestCurl
+                    )
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("手动复制 / 测试命令")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.secondary)
+            }
+            .tint(Color.secondary)
         }
     }
 
@@ -689,12 +830,12 @@ public struct DashboardView: View {
 
     @ViewBuilder
     private var settingsStack: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             LiquidGlassCapsule(
                 cornerRadius: 28,
-                contentPadding: EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
+                contentPadding: EdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14)
             ) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Image(systemName: "bell.badge.fill")
                             .frame(width: 16, alignment: .center)
@@ -750,21 +891,13 @@ public struct DashboardView: View {
 
             LiquidGlassCapsule(
                 cornerRadius: 28,
-                contentPadding: EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
+                contentPadding: EdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14)
             ) {
-                VStack(spacing: 8) {
-                    statusRow(
-                        icon: "bird",
-                        title: "Magpie 网关",
-                        value: "127.0.0.1:3425",
-                        online: appState.snapshot.magpieOnline,
-                        onlineText: "在线",
-                        offlineText: "离线"
-                    )
+                VStack(spacing: 6) {
                     statusRow(
                         icon: "antenna.radiowaves.left.and.right",
-                        title: "Hook 纯插件监听模式",
-                        value: "127.0.0.1:\(String(appState.hookPort))",
+                        title: "本地监听服务",
+                        value: "127.0.0.1:\(appState.hookPort)",
                         online: appState.hookServerRunning,
                         onlineText: "监听中",
                         offlineText: "未监听"
@@ -794,6 +927,7 @@ public struct DashboardView: View {
                 }
             }
 
+            dispatchSettingsCapsule
             hooksQuickCopyCapsule
         }
     }
@@ -884,6 +1018,7 @@ public struct DashboardView: View {
         }
         if mode == .settings {
             appState.refreshHookStatuses()
+            appState.refreshDispatchState()
             appState.refreshNotificationPermission()
         }
     }
@@ -963,6 +1098,34 @@ private struct AgentIconWell: View {
     }
 }
 
+struct AgentFamilyStack: View {
+    let agent: AgentStatusItem
+    let badge: AgentStatusItem.SessionBadge?
+    let isAnimating: Bool
+    let morphNS: Namespace.ID
+    let childrenExpanded: Bool
+    let onToggleChildren: () -> Void
+    let onActivate: (AgentStatusItem) -> Void
+    let onCancel: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 4) {
+            AgentGlassCapsule(
+                item: agent, sessionBadge: badge, expanded: true, isAnimating: isAnimating,
+                morphNS: morphNS, childrenExpanded: childrenExpanded,
+                onToggleChildren: agent.childAgents.isEmpty ? nil : onToggleChildren,
+                onActivate: { onActivate(agent) }
+            )
+            if childrenExpanded && !agent.childAgents.isEmpty {
+                ChildAgentTreeView(parentName: agent.name, children: agent.childAgents,
+                                   isAnimating: isAnimating, onActivate: onActivate, onCancel: onCancel)
+                    .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .top)), removal: .opacity))
+            }
+        }
+        .frame(width: DashboardView.contentWidth)
+    }
+}
+
 // MARK: - AgentGlassCapsule
 
 @MainActor
@@ -970,42 +1133,116 @@ struct AgentGlassCapsule: View {
     @Environment(\.colorScheme) private var colorScheme
     let item: AgentStatusItem
     let showSession: Bool
+    let sessionBadge: AgentStatusItem.SessionBadge?
     let expanded: Bool
     var isAnimating: Bool = true
     let morphNS: Namespace.ID
+    let childrenExpanded: Bool
+    let onToggleChildren: (() -> Void)?
     let onActivate: () -> Void
+
+    init(item: AgentStatusItem, showSession: Bool = false, sessionBadge: AgentStatusItem.SessionBadge? = nil,
+         expanded: Bool, isAnimating: Bool = true, morphNS: Namespace.ID,
+         childrenExpanded: Bool = false, onToggleChildren: (() -> Void)? = nil,
+         onActivate: @escaping () -> Void) {
+        self.item = item
+        self.showSession = showSession
+        self.sessionBadge = sessionBadge
+        self.expanded = expanded
+        self.isAnimating = isAnimating
+        self.morphNS = morphNS
+        self.childrenExpanded = childrenExpanded
+        self.onToggleChildren = onToggleChildren
+        self.onActivate = onActivate
+    }
+
+    private var effectiveBadge: AgentStatusItem.SessionBadge? {
+        if let sessionBadge { return sessionBadge }
+        if let title = item.normalizedSessionTitle { return .init(text: title) }
+        guard showSession else { return nil }
+        let project = item.projectDisplayName
+        return .init(text: project ?? item.shortSessionIdentifier, isMonospacedFallback: project == nil)
+    }
+
+    private var statusLabel: String {
+        [item.name, effectiveBadge?.text, item.state.consoleLabel].compactMap { $0 }.joined(separator: " · ")
+    }
 
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onActivate) {
-            LiquidGlassCapsule(
-                height: expanded ? 56 : 44,
-                highlighted: hovering,
-                interactive: true,
-                contentPadding: EdgeInsets()
-            ) {
-                HStack(spacing: 9) {
-                    AgentIconWell()
-                        .overlay { AgentBrandIcon(kind: item.kind, size: expanded ? 22 : 19) }
-                        .overlay { AgentStatusRing(state: item.state, isAnimating: isAnimating) }
-                        .matchedGeometryEffect(id: "icon-\(item.id)", in: morphNS)
-                        .frame(width: expanded ? 38 : 32, height: expanded ? 38 : 32)
-
-                    if expanded {
-                        details
-                            .transition(.opacity.combined(with: .offset(x: 12)))
-                        Spacer(minLength: 0)
+        LiquidGlassCapsule(height: expanded ? 56 : 44, highlighted: hovering,
+                           interactive: true, contentPadding: EdgeInsets()) {
+            HStack(spacing: 6) {
+                Button(action: onToggleChildren ?? onActivate) {
+                    HStack(spacing: 9) {
+                        AgentIconWell()
+                            .overlay { AgentBrandIcon(kind: item.kind, size: expanded ? 22 : 19) }
+                            .overlay { AgentStatusRing(state: item.state, isAnimating: isAnimating) }
+                            .matchedGeometryEffect(id: "icon-\(item.id)", in: morphNS)
+                            .frame(width: expanded ? 38 : 32, height: expanded ? 38 : 32)
+                            .overlay(alignment: .bottomTrailing) {
+                                if !expanded && !item.childAgents.isEmpty {
+                                    Text("\(item.childAgents.count)")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .minimumScaleFactor(0.5).lineLimit(1)
+                                        .foregroundStyle(.white)
+                                        .frame(width: 14, height: 14)
+                                        .background(delegationTint, in: Circle())
+                                }
+                            }
+                        if expanded {
+                            details.transition(.opacity.combined(with: .offset(x: 12)))
+                            Spacer(minLength: 0)
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, expanded ? 9 : 0)
+                .help(expanded ? statusLabel : "展开 Agent 列表")
+                .accessibilityLabel(statusLabel)
+
+                if expanded, let onToggleChildren {
+                    Button(action: onActivate) {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.secondary)
+                            .frame(width: 20, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .help("打开 \(item.name)")
+                    .accessibilityLabel("打开 \(item.name)")
+                    Button(action: onToggleChildren) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.turn.down.right").font(.system(size: 9, weight: .bold))
+                            Text("\(item.childAgents.count)")
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .rotationEffect(.degrees(childrenExpanded ? 180 : 0))
+                        }
+                        .foregroundStyle(delegationTint)
+                        .padding(.horizontal, 7).padding(.vertical, 5)
+                        .background(delegationTint.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                        .fixedSize()
+                    }
+                    .help(childrenExpanded ? "收起子 Agent" : "展开 \(item.childAgents.count) 个子 Agent")
+                    .accessibilityLabel("\(childrenExpanded ? "收起" : "展开") \(item.childAgents.count) 个子任务")
+                }
             }
-            .contentShape(Rectangle())
+            .padding(.horizontal, expanded ? 9 : 0)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(expanded ? "\(item.name) · \(item.state.consoleLabel)" : "展开 Agent 列表")
-        .accessibilityLabel("\(item.name) · \(item.state.consoleLabel)")
+    }
+
+    private var delegationTint: Color {
+        let states = item.childAgents.map(\.state)
+        if states.contains(.waitingApproval) || states.contains(.error) { return Color(hex: "#FF3B30") }
+        if states.contains(where: \.isActive) { return Color(hex: "#A855F7") }
+        if item.childAgents.allSatisfy(\.showsCompletedRing) { return Color(hex: "#22C55E") }
+        return .secondary
     }
 
     private var details: some View {
@@ -1015,14 +1252,18 @@ struct AgentGlassCapsule: View {
                 Text(item.name)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.primary)
-                if showSession {
-                    Text(String(item.id.suffix(8)))
-                        .font(.system(size: 10, design: .monospaced))
+                    .layoutPriority(1)
+                if let badge = effectiveBadge {
+                    Text(badge.text)
+                        .font(badge.isMonospacedFallback
+                              ? .system(size: 10, design: .monospaced)
+                              : .system(size: 10.5, weight: .medium))
                         .foregroundStyle(Color.secondary)
-                        .padding(.horizontal, 6)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14), in: Capsule())
-                        .fixedSize()
+                        .background(Color.primary.opacity(colorScheme == .light ? 0.08 : 0.13), in: Capsule())
                 }
             }
             HStack(spacing: 4) {
@@ -1037,6 +1278,152 @@ struct AgentGlassCapsule: View {
                         .foregroundStyle(Color.secondary)
                 }
             }
+        }
+        .lineLimit(1)
+    }
+}
+
+struct TreeBranchShape: Shape {
+    let isLast: Bool
+    var topOverhang: CGFloat = 4
+
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: 16, y: -topOverhang))
+            path.addLine(to: CGPoint(x: 16, y: rect.midY - 6))
+            path.addQuadCurve(to: CGPoint(x: 22, y: rect.midY), control: CGPoint(x: 16, y: rect.midY))
+            path.addLine(to: CGPoint(x: 25, y: rect.midY))
+            if !isLast {
+                path.move(to: CGPoint(x: 16, y: rect.midY - 6))
+                path.addLine(to: CGPoint(x: 16, y: rect.maxY + 4))
+            }
+        }
+    }
+}
+
+extension AgentStatusItem {
+    var showsCompletedRing: Bool {
+        state == .completed || (isSubagent && state == .idle && dispatchTaskId == nil)
+    }
+}
+
+struct ChildAgentTreeView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let parentName: String
+    let children: [AgentStatusItem]
+    let isAnimating: Bool
+    let onActivate: (AgentStatusItem) -> Void
+    let onCancel: (String) -> Void
+
+    var body: some View {
+        let childBadges = AgentStatusItem.sessionBadges(for: children)
+        VStack(spacing: 4) {
+            ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
+                HStack(spacing: 0) {
+                    TreeBranchShape(isLast: index == children.count - 1, topOverhang: index == 0 ? 4 : 0)
+                        .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                        .frame(width: 26, height: 44)
+                        .overlay { Circle().frame(width: 3.5, height: 3.5).position(x: 25, y: 22) }
+                        .foregroundStyle(branchColor(child))
+                        .accessibilityHidden(true)
+                    ChildAgentGlassCapsule(parentName: parentName, child: child, badge: childBadges[child.id],
+                                           isAnimating: isAnimating, onActivate: onActivate, onCancel: onCancel)
+                }
+            }
+        }
+    }
+
+    private func branchColor(_ child: AgentStatusItem) -> Color {
+        let state = child.state
+        if state == .waitingApproval || state == .error { return Color(hex: "#FF3B30").opacity(0.60) }
+        if state.isActive { return Color(hex: "#A855F7").opacity(colorScheme == .light ? 0.55 : 0.65) }
+        if child.showsCompletedRing { return Color(hex: "#22C55E").opacity(0.55) }
+        return Color.primary.opacity(0.24)
+    }
+}
+
+struct ChildAgentGlassCapsule: View {
+    let parentName: String
+    let child: AgentStatusItem
+    let badge: AgentStatusItem.SessionBadge?
+    let isAnimating: Bool
+    let onActivate: (AgentStatusItem) -> Void
+    let onCancel: (String) -> Void
+    @State private var hovering = false
+    @State private var hoveringStop = false
+
+    var body: some View {
+        let label = "\(parentName) ↳ \(child.name)\(badge.map { " · \($0.text)" } ?? "") · \(child.state.consoleLabel)"
+        LiquidGlassCapsule(height: 44, highlighted: hovering, interactive: true, contentPadding: EdgeInsets()) {
+            HStack(spacing: 8) {
+                Button { onActivate(child) } label: {
+                    HStack(spacing: 8) {
+                        AgentIconWell()
+                            .overlay { AgentBrandIcon(kind: child.kind, size: 16) }
+                            .overlay {
+                                AgentStatusRing(state: child.showsCompletedRing ? .completed : child.state,
+                                                isAnimating: isAnimating, lineWidth: 1.8)
+                            }
+                            .frame(width: 28, height: 28)
+                        details
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .help(label)
+                .accessibilityLabel(label)
+
+                if let taskID = child.dispatchTaskId, child.state.isActive {
+                    Button { onCancel(taskID) } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(hoveringStop ? Color(hex: "#FF3B30") : Color.secondary)
+                            .frame(width: 24, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .onHover { hoveringStop = $0 }
+                    .help("停止此子任务")
+                    .accessibilityLabel("停止 \(child.name) 子任务")
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .frame(width: DashboardView.contentWidth - 26)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+
+    private var details: some View {
+        let copy = LivelyStatusCopy(child)
+        return VStack(alignment: .leading, spacing: 1.5) {
+            HStack(spacing: 5) {
+                Text(child.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .layoutPriority(1)
+                if let badge {
+                    Text(badge.text)
+                        .font(.system(size: 10, weight: .medium, design: badge.isMonospacedFallback ? .monospaced : .default))
+                        .foregroundStyle(Color.secondary)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.09), in: Capsule())
+                }
+            }
+            HStack(spacing: 4) {
+                Text(copy.phrase).foregroundStyle(child.state.consoleColor).fixedSize()
+                if let metadata = copy.metadata {
+                    Text("· \(metadata)")
+                } else if child.state.isActive, isAnimating, let start = child.startedAt {
+                    TimelineView(.periodic(from: start, by: 1)) { context in
+                        let seconds = max(0, Int(context.date.timeIntervalSince(start)))
+                        Text(seconds < 60 ? "· \(seconds)s" : String(format: "· %dm %02ds", seconds / 60, seconds % 60))
+                    }
+                }
+            }
+            .font(.system(size: 10.5))
+            .foregroundStyle(Color.secondary)
         }
         .lineLimit(1)
     }
@@ -1058,6 +1445,7 @@ private struct AgentStatusRing: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let state: AgentRunState
     var isAnimating: Bool = true
+    var lineWidth: CGFloat = 2.2
 
     private var paused: Bool { reduceMotion || !isAnimating }
 
@@ -1076,22 +1464,22 @@ private struct AgentStatusRing: View {
         case .waitingApproval:
             spinningGradientRing(color: Color(hex: "#FF3B30"), period: 1.0)
         case .completed:
-            spinningGradientRing(color: Color(hex: "#22C55E"), period: 1.2)
+            Circle().strokeBorder(Color(hex: "#22C55E"), lineWidth: lineWidth)
         case .error:
-            Circle().strokeBorder(Color(hex: "#FF3B30"), lineWidth: 2.2)
+            Circle().strokeBorder(Color(hex: "#FF3B30"), lineWidth: lineWidth)
         case .delegating:
             TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused)) { context in
                 let seconds = context.date.timeIntervalSinceReferenceDate
                 ZStack {
                     Circle()
-                        .strokeBorder(Color.purple.opacity(0.14), lineWidth: 2.2)
+                        .strokeBorder(Color.purple.opacity(0.14), lineWidth: lineWidth)
                     Circle()
-                        .strokeBorder(Self.spectrum, lineWidth: 2.2)
+                        .strokeBorder(Self.spectrum, lineWidth: lineWidth)
                         .rotationEffect(.degrees(paused ? -45 : (seconds / 4.0) * 360))
                 }
             }
         case .idle, .offline:
-            Circle().strokeBorder(Color.gray.opacity(0.45), lineWidth: 2.2)
+            Circle().strokeBorder(Color.gray.opacity(0.45), lineWidth: lineWidth)
         }
     }
 
@@ -1112,9 +1500,9 @@ private struct AgentStatusRing: View {
 
             ZStack {
                 Circle()
-                    .strokeBorder(color.opacity(0.14), lineWidth: 2.2)
+                    .strokeBorder(color.opacity(0.14), lineWidth: lineWidth)
                 Circle()
-                    .strokeBorder(gradient, lineWidth: 2.2)
+                    .strokeBorder(gradient, lineWidth: lineWidth)
                     .rotationEffect(.degrees(paused ? -45 : (seconds / period) * 360))
             }
         }

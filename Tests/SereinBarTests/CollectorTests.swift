@@ -55,250 +55,6 @@ final class CollectorTests: XCTestCase {
         return Calendar.current.date(from: components)!
     }
 
-    // MARK: - MagpieCollector.parseQuotas
-
-    func testParseQuotasHandlesWindowsBalanceAndMissingFields() throws {
-        let json = """
-        {
-          "copilot/rainyangty": {
-            "at": "2026-12-18T11:59:30Z",
-            "quota": {
-              "provider": "copilot",
-              "name": "rainyangty",
-              "icon": "github",
-              "plan": "Pro",
-              "accessSku": "copilot-pro",
-              "user": "rainyangty",
-              "windows": [
-                { "name": "Monthly", "used": 42.5, "resetsAt": "2027-01-01T00:00:00Z", "display": "42.5% used" },
-                { "name": "Weekly", "used": 10, "resetsAt": null, "display": "10%" }
-              ],
-              "readAt": "2026-12-18T11:59:30Z"
-            }
-          },
-          "deepseek/balance main": {
-            "at": "2026-12-18T11:58:00Z",
-            "quota": {
-              "provider": "deepseek",
-              "name": "DeepSeek Main",
-              "plan": null,
-              "user": "rainyangty",
-              "balance": "¥ 123.45",
-              "windows": [],
-              "readAt": "2026-12-18T11:58:00Z"
-            }
-          },
-          "mystery/flat": {
-            "unknownTopLevel": [1, 2, 3],
-            "quota": {
-              "provider": "mystery",
-              "windows": [
-                { "name": "Bonus", "used": "12.5%", "mysteryKey": { "nested": true } }
-              ]
-            }
-          }
-        }
-        """
-
-        let collector = MagpieCollector(configDirectory: try makeTempDirectory())
-        let summaries = collector.parseQuotas(data: Data(json.utf8))
-
-        XCTAssertEqual(summaries.count, 3)
-        XCTAssertEqual(summaries.map(\.id), ["copilot/rainyangty", "deepseek/balance main", "mystery/flat"])
-
-        let copilot = try XCTUnwrap(summaries.first { $0.id == "copilot/rainyangty" })
-        XCTAssertEqual(copilot.provider, "copilot")
-        XCTAssertEqual(copilot.accountName, "rainyangty")
-        XCTAssertEqual(copilot.plan, "Pro")
-        XCTAssertNil(copilot.balanceText)
-        XCTAssertEqual(copilot.windows.count, 2)
-        XCTAssertEqual(copilot.windows[0].id, "copilot/rainyangty#0")
-        XCTAssertEqual(copilot.windows[0].name, "Monthly")
-        XCTAssertEqual(try XCTUnwrap(copilot.windows[0].used), 42.5, accuracy: 0.0001)
-        XCTAssertEqual(copilot.windows[0].resetsAt, "2027-01-01T00:00:00Z")
-        XCTAssertEqual(copilot.windows[0].display, "42.5% used")
-        XCTAssertEqual(copilot.windows[1].name, "Weekly")
-        XCTAssertEqual(try XCTUnwrap(copilot.windows[1].used), 10.0, accuracy: 0.0001)
-        XCTAssertNil(copilot.windows[1].resetsAt)
-        XCTAssertEqual(copilot.updatedAt, parseISOString("2026-12-18T11:59:30Z"))
-
-        let deepseek = try XCTUnwrap(summaries.first { $0.id == "deepseek/balance main" })
-        XCTAssertEqual(deepseek.provider, "deepseek")
-        XCTAssertEqual(deepseek.accountName, "DeepSeek Main")
-        XCTAssertNil(deepseek.plan)
-        XCTAssertEqual(deepseek.balanceText, "¥ 123.45")
-        XCTAssertTrue(deepseek.windows.isEmpty)
-        XCTAssertEqual(deepseek.updatedAt, parseISOString("2026-12-18T11:58:00Z"))
-
-        let mystery = try XCTUnwrap(summaries.first { $0.id == "mystery/flat" })
-        XCTAssertEqual(mystery.provider, "mystery")
-        XCTAssertEqual(mystery.accountName, "flat")
-        XCTAssertNil(mystery.plan)
-        XCTAssertNil(mystery.balanceText)
-        XCTAssertNil(mystery.updatedAt)
-        XCTAssertEqual(mystery.windows.count, 1)
-        XCTAssertEqual(try XCTUnwrap(mystery.windows[0].used), 12.5, accuracy: 0.0001)
-
-        XCTAssertEqual(collector.parseQuotas(data: Data("not json".utf8)), [])
-        XCTAssertEqual(collector.parseQuotas(data: Data()), [])
-    }
-
-    // MARK: - MagpieCollector.parseUsageLines
-
-    func testParseUsageLinesFiltersTodayAndOrdersRecent() throws {
-        let now = localDate(year: 2026, month: 12, day: 18, hour: 12, minute: 0)
-        let today0900 = localDate(year: 2026, month: 12, day: 18, hour: 9, minute: 0)
-        let today1015 = localDate(year: 2026, month: 12, day: 18, hour: 10, minute: 15)
-        let today1130 = localDate(year: 2026, month: 12, day: 18, hour: 11, minute: 30)
-        let yesterday1800 = localDate(year: 2026, month: 12, day: 17, hour: 18, minute: 0)
-
-        let content = """
-        {"t":"\(isoString(today0900))","agent":"claude","provider":"anthropic","model":"claude-sonnet-4","in":1200,"out":350,"cache_read":800,"ms":840,"status":200}
-        this line is malformed and should be skipped
-        {"t":"\(isoString(yesterday1800))","agent":"codex","provider":"openai","model":"gpt-6.3-astra","in":9999,"out":1111,"cache_read":0,"ms":100,"status":200}
-        {"t":"\(isoString(today1015))","agent":"codex","provider":"openai","model":"gpt-6.3-astra","in":500,"out":120,"cache_read":0,"ms":420,"status":200}
-        {"t":"\(isoString(today1130))","agent":"claude","provider":"anthropic","model":"claude-sonnet-4","in":100,"out":50,"cache_read":10,"ms":300,"status":500,"err":"upstream timeout"}
-        """
-
-        let collector = MagpieCollector(configDirectory: try makeTempDirectory())
-        let parsed = collector.parseUsageLines(content, now: now)
-
-        // Only today's tokens are aggregated: claude 1200+100 in, 350+50 out.
-        XCTAssertEqual(parsed.tokensByAgent[.claudeCode], AgentTokenTotals(tokensIn: 1300, tokensOut: 400))
-        XCTAssertEqual(parsed.tokensByAgent[.codex], AgentTokenTotals(tokensIn: 500, tokensOut: 120))
-        XCTAssertEqual(parsed.tokensByAgent.count, 2)
-
-        // Newest first across all four valid lines.
-        XCTAssertEqual(
-            parsed.recent.map(\.timestamp),
-            [today1130, today1015, today0900, yesterday1800]
-        )
-        let newest = try XCTUnwrap(parsed.recent.first)
-        XCTAssertEqual(newest.agent, "claude")
-        XCTAssertEqual(newest.provider, "anthropic")
-        XCTAssertEqual(newest.model, "claude-sonnet-4")
-        XCTAssertEqual(newest.tokensIn, 100)
-        XCTAssertEqual(newest.tokensOut, 50)
-        XCTAssertEqual(newest.cacheRead, 10)
-        XCTAssertEqual(newest.latencyMs, 300)
-        XCTAssertEqual(newest.statusCode, 500)
-        XCTAssertEqual(newest.error, "upstream timeout")
-
-        // lastByAgent tracks the newest event per agent, even across days.
-        XCTAssertEqual(parsed.lastByAgent[.claudeCode]?.timestamp, today1130)
-        XCTAssertEqual(parsed.lastByAgent[.claudeCode]?.statusCode, 500)
-        XCTAssertEqual(parsed.lastByAgent[.codex]?.timestamp, today1015)
-        XCTAssertEqual(parsed.lastByAgent[.codex]?.tokensIn, 500)
-
-        // maxRecent keeps only the newest entries.
-        let limited = collector.parseUsageLines(content, now: now, maxRecent: 2)
-        XCTAssertEqual(limited.recent.count, 2)
-        XCTAssertEqual(limited.recent.map(\.timestamp), [today1130, today1015])
-        XCTAssertEqual(limited.tokensByAgent[.claudeCode], AgentTokenTotals(tokensIn: 1300, tokensOut: 400))
-
-        let empty = collector.parseUsageLines("", now: now)
-        XCTAssertTrue(empty.recent.isEmpty)
-        XCTAssertTrue(empty.tokensByAgent.isEmpty)
-        XCTAssertTrue(empty.lastByAgent.isEmpty)
-    }
-
-    // MARK: - MagpieCollector.parseMagpieLS
-
-    func testParseMagpieLS() {
-        let output = """
-        Agents
-        ─────────────────────────────────────────────
-          Claude Code       claude-sonnet-4.5  ·  effort high    ~/.claude/settings.json
-          Codex             gpt-6.3-astra  ·  effort low    ~/.codex/config.toml
-          Antigravity       gemini-3-pro  ·  effort high    ~/.config/antigravity/config.json
-          OpenCode          —  ·  not configured    ~/.config/opencode/opencode.json
-          VS Code           gpt-5-codex  ·  effort medium    ~/.config/vscode/settings.json
-          DeepSeek Harness  deepseek-v4  ·  effort high    ~/.dsh/config.json
-          Rex               rex-large      ~/.rex/config.json
-          Magpie            magpie-router  ~/.config/magpie/config.toml
-        """
-
-        let collector = MagpieCollector(configDirectory: FileManager.default.temporaryDirectory)
-        let models = collector.parseMagpieLS(output)
-
-        XCTAssertEqual(models[.claudeCode], "claude-sonnet-4.5")
-        XCTAssertEqual(models[.codex], "gpt-6.3-astra")
-        XCTAssertEqual(models[.antigravity], "gemini-3-pro")
-        XCTAssertEqual(models[.vscode], "gpt-5-codex")
-        XCTAssertEqual(models[.deepseekHarness], "deepseek-v4")
-        XCTAssertEqual(models[.rex], "rex-large")
-        XCTAssertEqual(models[.magpie], "magpie-router")
-        XCTAssertNil(models[.opencode])
-        XCTAssertEqual(models.count, 7)
-
-        XCTAssertTrue(collector.parseMagpieLS("").isEmpty)
-        XCTAssertTrue(collector.parseMagpieLS("Agents\n────\n").isEmpty)
-    }
-
-    // MARK: - MagpieCollector.collect (fixtures + ls caching)
-
-    func testCollectLoadsFilesAndCachesMagpieLS() async throws {
-        let root = try makeTempDirectory()
-        let configDir = root.appendingPathComponent("magpie", isDirectory: true)
-        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
-
-        let quotasJSON = """
-        {
-          "copilot/rainyangty": {
-            "at": "2026-12-18T11:59:30Z",
-            "quota": {
-              "provider": "copilot",
-              "name": "rainyangty",
-              "plan": "Pro",
-              "windows": [ { "name": "Monthly", "used": 42.5 } ],
-              "readAt": "2026-12-18T11:59:30Z"
-            }
-          }
-        }
-        """
-        try Data(quotasJSON.utf8).write(to: configDir.appendingPathComponent("quotas.json"))
-
-        let now = Date()
-        let usageLine = """
-        {"t":"\(isoString(now))","agent":"claude","provider":"anthropic","model":"claude-sonnet-4","in":120,"out":30,"cache_read":0,"ms":200,"status":200}
-        """
-        try Data((usageLine + "\n").utf8).write(to: configDir.appendingPathComponent("usage.jsonl"))
-
-        let counterURL = root.appendingPathComponent("ls-count.txt")
-        let scriptURL = root.appendingPathComponent("fake-magpie")
-        let script = """
-        #!/bin/sh
-        echo run >> '\(counterURL.path)'
-        echo '  Codex             gpt-6.3-astra  ·  effort low    ~/.codex/config.toml'
-        """
-        try Data(script.utf8).write(to: scriptURL)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
-        let collector = MagpieCollector(
-            configDirectory: configDir,
-            gatewayPort: 65533,
-            cliPath: scriptURL.path,
-            lsCacheTTL: 30,
-            gatewayTimeout: 0.1
-        )
-
-        let first = await collector.collect()
-        XCTAssertEqual(first.quotas.count, 1)
-        XCTAssertEqual(first.quotas.first?.provider, "copilot")
-        XCTAssertEqual(first.tokensByAgent[.claudeCode], AgentTokenTotals(tokensIn: 120, tokensOut: 30))
-        XCTAssertEqual(first.configuredModels[.codex], "gpt-6.3-astra")
-        XCTAssertEqual(first.recentEvents.count, 1)
-        XCTAssertEqual(first.lastEventByAgent[.claudeCode]?.model, "claude-sonnet-4")
-
-        let second = await collector.collect()
-        XCTAssertEqual(second.configuredModels[.codex], "gpt-6.3-astra")
-
-        let counterData = try Data(contentsOf: counterURL)
-        let counterContent = String(data: counterData, encoding: .utf8) ?? ""
-        // The CLI must only have been spawned once thanks to the 30s cache.
-        XCTAssertEqual(counterContent.split(whereSeparator: \.isNewline).count, 1)
-    }
-
     // MARK: - ProcessProbe.parsePSOutput
 
     private let psFixture = """
@@ -433,7 +189,7 @@ final class CollectorTests: XCTestCase {
         """)
         XCTAssertEqual(Set(rows.map(\.kind)), [.antigravity, .vscode, .opencode, .rex, .magpie, .codex])
         XCTAssertTrue(rows.allSatisfy { !$0.isActive && !$0.hasActiveSubagent })
-        let snapshot = StatusMerger().merge(magpie: .empty, processes: rows, hooks: [:], now: Date())
+        let snapshot = StatusMerger().merge(processes: rows, hooks: [:], now: Date())
         XCTAssertEqual(snapshot.activeCount, 0)
         XCTAssertTrue(snapshot.agents.allSatisfy { $0.state == .idle })
         var allocator = ActiveSlotAllocator()
@@ -481,11 +237,8 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(row.observedState, expected)
         XCTAssertEqual(row.isActive, expected.isActive)
         let now = Date()
-        let event = MagpieUsageEvent(id: "turn", timestamp: now, agent: "antigravity", provider: "google",
-                                     model: "gemini", tokensIn: 5, tokensOut: 2, statusCode: 200, error: nil)
-        let magpie = MagpieSnapshot(lastEventByAgent: [.antigravity: event])
         func merged() -> AgentStatusItem? {
-            StatusMerger().merge(magpie: magpie, processes: [row], hooks: [:], now: now).agents.first
+            StatusMerger().merge(processes: [row], hooks: [:], now: now).agents.first
         }
         XCTAssertEqual(merged()?.state, expected)
         if expected == .waitingApproval { XCTAssertEqual(merged()?.detail, "等待批准") }
@@ -504,7 +257,7 @@ final class CollectorTests: XCTestCase {
             let now = Date()
             let hook = HookEventRecord(kind: .antigravity, state: .toolCalling,
                                        expiresAt: now.addingTimeInterval(90))
-            let snapshot = StatusMerger().merge(magpie: .empty, processes: [row],
+            let snapshot = StatusMerger().merge(processes: [row],
                                                 hooks: [.antigravity: hook], now: now)
             XCTAssertEqual(snapshot.agents.first?.state, expected)
             XCTAssertEqual(snapshot.waitingCount, status == 9 ? 1 : 0)
@@ -566,7 +319,7 @@ final class CollectorTests: XCTestCase {
             if parentExists { _ = try stepDatabase([3], in: directory, name: parent) }
             let rows = probe.parsePSOutput(psFixture).filter { $0.kind == .antigravity }
             XCTAssertEqual(rows.map(\.isSubagent), [false])
-            let snapshot = StatusMerger().merge(magpie: .empty, processes: rows, hooks: [], now: Date())
+            let snapshot = StatusMerger().merge(processes: rows, hooks: [], now: Date())
             XCTAssertEqual(snapshot.agents.map(\.id), ["antigravity:\(id)"])
             XCTAssertEqual(snapshot.agents.map(\.state), [.running])
         }
@@ -585,7 +338,7 @@ final class CollectorTests: XCTestCase {
             if parentExists { _ = try stepDatabase([3], in: directory, name: parent) }
             let rows = probe.parsePSOutput(psFixture).filter { $0.kind == .antigravity }
             XCTAssertEqual(rows.map(\.isSubagent), [parentExists])
-            let snapshot = StatusMerger().merge(magpie: .empty, processes: rows, hooks: [hook], now: Date())
+            let snapshot = StatusMerger().merge(processes: rows, hooks: [hook], now: Date())
             XCTAssertEqual(snapshot.agents.map(\.id), parentExists ? [] : ["antigravity:\(id)"])
         }
     }
@@ -613,7 +366,7 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(parents.map(\.observedState), [.running, .waitingApproval])
         let childHook = HookEventRecord(kind: .antigravity, state: .running,
                                         expiresAt: Date().addingTimeInterval(60), sessionId: "child")
-        let snapshot = StatusMerger().merge(magpie: .empty, processes: rows, hooks: [childHook], now: Date())
+        let snapshot = StatusMerger().merge(processes: rows, hooks: [childHook], now: Date())
         XCTAssertEqual(snapshot.agents.map(\.id), ["antigravity:conv-2", "antigravity:conv-1"])
     }
 
@@ -661,14 +414,14 @@ final class CollectorTests: XCTestCase {
         var row = ProcessAgentObservation(kind: .antigravity, pid: 901, hasActiveSubagent: true,
                                           observedState: .idle)
         let merger = StatusMerger()
-        let waiting = merger.merge(magpie: .empty, processes: [row], hooks: [hook], now: now)
+        let waiting = merger.merge(processes: [row], hooks: [hook], now: now)
         XCTAssertEqual(waiting.agents.map(\.state), [.delegating])
         row.observedState = .waitingApproval
-        let approval = merger.merge(magpie: .empty, processes: [row], hooks: [hook], now: now)
+        let approval = merger.merge(processes: [row], hooks: [hook], now: now)
         XCTAssertEqual(approval.agents.map(\.state), [.waitingApproval])
         row.observedState = .idle
         row.hasActiveSubagent = false
-        let finished = merger.merge(magpie: .empty, processes: [row], hooks: [hook], now: now)
+        let finished = merger.merge(processes: [row], hooks: [hook], now: now)
         XCTAssertEqual(finished.agents.map(\.state), [.idle])
     }
 
@@ -712,21 +465,17 @@ final class CollectorTests: XCTestCase {
         """
         let client = "\n903 902 9 1024 rex /usr/local/bin/rex run --wait -- codex exec -m gpt-6.3-astra task"
         let now = Date()
-        let event = MagpieUsageEvent(id: "exec", timestamp: now, agent: "codex", provider: "openai",
-                                     model: "gpt-6.3-astra", tokensIn: 50, tokensOut: 10, statusCode: 200, error: nil)
         for fixture in [server + client, server] {
             let rows = probe.parsePSOutput(fixture)
             XCTAssertEqual(rows.first { $0.pid == 905 }?.isSubagent, true)
             XCTAssertEqual(rows.first { $0.pid == 906 }?.isActive, false)
             XCTAssertEqual(rows.first { $0.kind == .rex }?.pid, 904)
-            for magpie in [MagpieSnapshot.empty, MagpieSnapshot(lastEventByAgent: [.codex: event])] {
-                let snapshot = StatusMerger().merge(magpie: magpie, processes: rows, hooks: [:], now: now)
-                XCTAssertEqual(snapshot.activeCount, 1)
-                var allocator = ActiveSlotAllocator()
-                let displayedRingAgents = allocator.allocate(liveAgents: snapshot.agents)
-                XCTAssertEqual(displayedRingAgents.map(\.kind), [.antigravity])
-                XCTAssertEqual(displayedRingAgents.map(\.state), [.delegating])
-            }
+            let snapshot = StatusMerger().merge(processes: rows, hooks: [:], now: now)
+            XCTAssertEqual(snapshot.activeCount, 1)
+            var allocator = ActiveSlotAllocator()
+            let displayedRingAgents = allocator.allocate(liveAgents: snapshot.agents)
+            XCTAssertEqual(displayedRingAgents.map(\.kind), [.antigravity])
+            XCTAssertEqual(displayedRingAgents.map(\.state), [.delegating])
         }
         let interactive = probe.parsePSOutput(server + client + "\n907 1 0 1024 codex codex --resume")
         XCTAssertTrue(interactive.contains { $0.kind == .codex && !$0.isSubagent && $0.isActive })
@@ -758,19 +507,11 @@ final class CollectorTests: XCTestCase {
         """)
         XCTAssertTrue(rows.contains { $0.kind == .antigravity && $0.isActive && $0.hasActiveSubagent })
         XCTAssertTrue(rows.contains { $0.kind == .claudeCode && $0.isSubagent })
-        let snapshot = StatusMerger().merge(magpie: .empty, processes: rows, hooks: [:], now: Date())
+        let snapshot = StatusMerger().merge(processes: rows, hooks: [:], now: Date())
         XCTAssertEqual(snapshot.agents.map(\.kind), [.antigravity])
         XCTAssertEqual(snapshot.agents.map(\.state), [.delegating])
         let unrelated = probe.parsePSOutput(psFixture + "\n702 0 1024 claude claude -p hello")
         XCTAssertFalse(unrelated.contains(where: \.hasActiveSubagent))
-    }
-
-    func testGatewayRemainsIdleEvenWithActiveSignals() {
-        let now = Date()
-        let hook = HookEventRecord(kind: .magpie, state: .error, expiresAt: now.addingTimeInterval(30))
-        let gateway = ProcessAgentObservation(kind: .magpie, pid: 900, isActive: true, hasActiveSubagent: true)
-        let snapshot = StatusMerger().merge(magpie: .empty, processes: [gateway], hooks: [.magpie: hook], now: now)
-        XCTAssertEqual(snapshot.agents.map(\.state), [.idle])
     }
 
     func testParsePSOutputUsesRecentSessionStateForActivity() throws {
@@ -1063,42 +804,6 @@ final class CollectorTests: XCTestCase {
 
     func testMergePriorityRules() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let claudeLast = MagpieUsageEvent(
-            id: "e-claude",
-            timestamp: now.addingTimeInterval(-2),
-            agent: "claude",
-            provider: "anthropic",
-            model: "claude-sonnet-4.5",
-            tokensIn: 100,
-            tokensOut: 40,
-            statusCode: 200
-        )
-        let codexLast = MagpieUsageEvent(
-            id: "e-codex",
-            timestamp: now.addingTimeInterval(-8),
-            agent: "codex",
-            provider: "openai",
-            model: "gpt-6.3-astra",
-            tokensIn: 50,
-            tokensOut: 10,
-            statusCode: 429,
-            error: "rate limited"
-        )
-        let magpie = MagpieSnapshot(
-            online: true,
-            configuredModels: [
-                .claudeCode: "claude-sonnet-4.5",
-                .codex: "gpt-6.3-astra",
-                .antigravity: "gemini-3-pro"
-            ],
-            quotas: [],
-            recentEvents: [claudeLast, codexLast],
-            tokensByAgent: [
-                .claudeCode: AgentTokenTotals(tokensIn: 1000, tokensOut: 500),
-                .codex: AgentTokenTotals(tokensIn: 200, tokensOut: 100)
-            ],
-            lastEventByAgent: [.claudeCode: claudeLast, .codex: codexLast]
-        )
         let processes: [ProcessAgentObservation] = [
             ProcessAgentObservation(kind: .claudeCode, pid: 101, cpuPercent: 12, memoryMB: 100, command: "claude", isActive: true),
             ProcessAgentObservation(kind: .codex, pid: 102, cpuPercent: 5, memoryMB: 50, command: "codex", isActive: false),
@@ -1116,137 +821,39 @@ final class CollectorTests: XCTestCase {
             )
         ]
 
-        let snapshot = StatusMerger().merge(magpie: magpie, processes: processes, hooks: hooks, now: now)
+        let snapshot = StatusMerger().merge(processes: processes, hooks: hooks, now: now)
 
-        // waitingApproval > error > running > offline
-        XCTAssertEqual(snapshot.agents.map(\.kind), [.claudeCode, .codex, .opencode, .antigravity])
+        XCTAssertEqual(snapshot.agents.map(\.kind), [.claudeCode, .opencode, .codex])
 
         let claude = snapshot.agents[0]
         XCTAssertEqual(claude.state, .waitingApproval)
         XCTAssertEqual(claude.projectPath, "/tmp/project")
         XCTAssertEqual(claude.detail, "Tool: Bash")
-        XCTAssertEqual(claude.model, "claude-sonnet-4.5")
         XCTAssertEqual(claude.pid, 101)
         XCTAssertEqual(claude.cpuPercent, 12)
         XCTAssertEqual(claude.memoryMB, 100)
-        XCTAssertEqual(claude.tokensInToday, 1000)
-        XCTAssertEqual(claude.tokensOutToday, 500)
         XCTAssertEqual(claude.source, .merged)
         XCTAssertEqual(claude.lastActiveAt, now.addingTimeInterval(-3))
 
-        let codex = snapshot.agents[1]
-        XCTAssertEqual(codex.state, .error)
-        XCTAssertEqual(codex.detail, "rate limited")
-        XCTAssertEqual(codex.model, "gpt-6.3-astra")
+        let codex = snapshot.agents[2]
+        XCTAssertEqual(codex.state, .idle)
         XCTAssertEqual(codex.pid, 102)
-        XCTAssertEqual(codex.source, .merged)
-        XCTAssertEqual(codex.lastActiveAt, now.addingTimeInterval(-8))
+        XCTAssertEqual(codex.source, .process)
 
-        let opencode = snapshot.agents[2]
+        let opencode = snapshot.agents[1]
         XCTAssertEqual(opencode.state, .running)
         XCTAssertEqual(opencode.source, .process)
         XCTAssertEqual(opencode.pid, 103)
         XCTAssertNil(opencode.model)
 
-        let antigravity = snapshot.agents[3]
-        XCTAssertEqual(antigravity.state, .offline)
-        XCTAssertEqual(antigravity.source, .magpie)
-        XCTAssertEqual(antigravity.model, "gemini-3-pro")
-        XCTAssertNil(antigravity.pid)
-
-        XCTAssertEqual(snapshot.agents.map(\.id), ["claudeCode", "codex", "opencode", "antigravity"])
-        XCTAssertEqual(snapshot.totalTokensToday, 1800)
         XCTAssertEqual(snapshot.activeCount, 2)
         XCTAssertEqual(snapshot.waitingCount, 1)
-        XCTAssertEqual(snapshot.errorCount, 1)
-        XCTAssertTrue(snapshot.magpieOnline)
-        XCTAssertEqual(snapshot.lastUpdatedAt, now)
-    }
-
-    func testMergeSortingByPriorityThenTokensThenDisplayName() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let magpie = MagpieSnapshot(
-            online: false,
-            configuredModels: [.vscode: "model-v", .magpie: "model-m"],
-            quotas: [],
-            recentEvents: [],
-            tokensByAgent: [
-                .claudeCode: AgentTokenTotals(tokensIn: 600, tokensOut: 300),
-                .rex: AgentTokenTotals(tokensIn: 400, tokensOut: 300),
-                .codex: AgentTokenTotals(tokensIn: 200, tokensOut: 100),
-                .vscode: AgentTokenTotals(tokensIn: 50, tokensOut: 50),
-                .magpie: AgentTokenTotals(tokensIn: 60, tokensOut: 40)
-            ],
-            lastEventByAgent: [:]
-        )
-
-        let snapshot = StatusMerger().merge(magpie: magpie, processes: [], hooks: [:], now: now)
-
-        XCTAssertEqual(snapshot.agents.map(\.kind), [.claudeCode, .rex, .codex, .magpie, .vscode])
-        XCTAssertTrue(snapshot.agents.allSatisfy { $0.state == .offline })
-        XCTAssertTrue(snapshot.agents.allSatisfy { $0.source == .magpie })
-        XCTAssertEqual(snapshot.agents.map(\.tokensInToday), [600, 400, 200, 60, 50])
-        XCTAssertEqual(snapshot.totalTokensToday, 2100)
-        XCTAssertEqual(snapshot.activeCount, 0)
-        XCTAssertEqual(snapshot.waitingCount, 0)
         XCTAssertEqual(snapshot.errorCount, 0)
-        XCTAssertFalse(snapshot.magpieOnline)
         XCTAssertEqual(snapshot.lastUpdatedAt, now)
     }
 
-    func testMergeRecentMagpieSuccessIsRunning() throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let event = MagpieUsageEvent(
-            id: "e1",
-            timestamp: now.addingTimeInterval(-5),
-            agent: "antigravity",
-            provider: "google",
-            model: "gemini-3-pro",
-            tokensIn: 20,
-            tokensOut: 10,
-            statusCode: 200
-        )
-        let magpie = MagpieSnapshot(
-            online: true,
-            configuredModels: [:],
-            quotas: [],
-            recentEvents: [event],
-            tokensByAgent: [.antigravity: AgentTokenTotals(tokensIn: 20, tokensOut: 10)],
-            lastEventByAgent: [.antigravity: event]
-        )
-
-        let snapshot = StatusMerger().merge(magpie: magpie, processes: [], hooks: [:], now: now)
-        XCTAssertEqual(snapshot.agents.count, 1)
-        let item = try XCTUnwrap(snapshot.agents.first)
-        XCTAssertEqual(item.kind, .antigravity)
-        XCTAssertEqual(item.state, .running)
-        XCTAssertEqual(item.source, .magpie)
-        XCTAssertEqual(item.model, "gemini-3-pro")
-        XCTAssertNil(item.detail)
-        XCTAssertEqual(item.lastActiveAt, now.addingTimeInterval(-5))
-    }
-
-    func testMergeIgnoresStaleMagpieAndExpiredHook() throws {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let staleEvent = MagpieUsageEvent(
-            id: "old",
-            timestamp: now.addingTimeInterval(-16),
-            agent: "codex",
-            provider: "openai",
-            model: "gpt-6.3-astra",
-            tokensIn: 10,
-            tokensOut: 5,
-            statusCode: 500,
-            error: "old failure"
-        )
-        let magpie = MagpieSnapshot(
-            online: true,
-            configuredModels: [.codex: "gpt-6.3-astra"],
-            quotas: [],
-            recentEvents: [staleEvent],
-            tokensByAgent: [:],
-            lastEventByAgent: [.codex: staleEvent]
-        )
+    func testMergeIgnoresExpiredHook() throws {
+        let now = Date()
         let processes: [ProcessAgentObservation] = [
             ProcessAgentObservation(kind: .codex, pid: 200, cpuPercent: 2, memoryMB: 40, command: "codex", isActive: true),
             ProcessAgentObservation(kind: .claudeCode, pid: 201, cpuPercent: 1, memoryMB: 20, command: "claude", isActive: false)
@@ -1260,14 +867,12 @@ final class CollectorTests: XCTestCase {
         )
 
         let snapshot = StatusMerger().merge(
-            magpie: magpie,
             processes: processes,
             hooks: [.claudeCode: expiredHook],
             now: now
         )
         let byKind = Dictionary(uniqueKeysWithValues: snapshot.agents.map { ($0.kind, $0) })
 
-        // Stale magpie error is ignored; active process means running.
         let codex = try XCTUnwrap(byKind[.codex])
         XCTAssertEqual(codex.state, .running)
         XCTAssertEqual(codex.source, .process)
@@ -1277,137 +882,6 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(claude.state, .idle)
         XCTAssertEqual(claude.source, .process)
         XCTAssertNil(claude.projectPath)
-    }
-
-    // MARK: - StatusMerger quota health
-
-    private func quotaSummary(
-        used: Double?,
-        display: String? = nil,
-        id: String = "anthropic/user",
-        secondWindowUsed: Double? = nil
-    ) -> MagpieQuotaSummary {
-        var windows = [
-            QuotaWindow(id: "\(id)#0", name: "5h", used: used, resetsAt: nil, display: display)
-        ]
-        if let secondWindowUsed {
-            windows.append(
-                QuotaWindow(id: "\(id)#1", name: "weekly", used: secondWindowUsed, resetsAt: nil, display: nil)
-            )
-        }
-        return MagpieQuotaSummary(
-            id: id,
-            provider: "anthropic",
-            accountName: "user",
-            plan: "pro",
-            balanceText: nil,
-            windows: windows,
-            updatedAt: nil
-        )
-    }
-
-    func testEvaluateQuotaHealthNinetyFiveUsed() {
-        let result = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 95.0)])
-        XCTAssertTrue(result.lowQuotaWarning)
-        XCTAssertEqual(result.lowestRemainingPercent, 5.0)
-    }
-
-    func testEvaluateQuotaHealthNinetySevenPointFiveUsed() {
-        let result = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 97.5)])
-        XCTAssertTrue(result.lowQuotaWarning)
-        XCTAssertEqual(result.lowestRemainingPercent, 2.5)
-    }
-
-    func testEvaluateQuotaHealthFractionUsed() {
-        // 0.96 is a 0...1 fraction => 96% used => 4% remaining.
-        let result = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 0.96)])
-        XCTAssertTrue(result.lowQuotaWarning)
-        XCTAssertEqual(result.lowestRemainingPercent, 4.0)
-
-        // Explicit fraction display agrees with the inferred normalization.
-        let withDisplay = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 0.96, display: "96%")])
-        XCTAssertTrue(withDisplay.lowQuotaWarning)
-        XCTAssertEqual(withDisplay.lowestRemainingPercent, 4.0)
-    }
-
-    func testEvaluateQuotaHealthEightyUsed() {
-        let result = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 80.0)])
-        XCTAssertFalse(result.lowQuotaWarning)
-        XCTAssertEqual(result.lowestRemainingPercent, 20.0)
-    }
-
-    func testEvaluateQuotaHealthEdgeCases() {
-        // No windows at all => no warning, no percentage.
-        let empty = StatusMerger.evaluateQuotaHealth([])
-        XCTAssertFalse(empty.lowQuotaWarning)
-        XCTAssertNil(empty.lowestRemainingPercent)
-
-        let noUsed = StatusMerger.evaluateQuotaHealth([quotaSummary(used: nil)])
-        XCTAssertFalse(noUsed.lowQuotaWarning)
-        XCTAssertNil(noUsed.lowestRemainingPercent)
-
-        // used == 1.0 is ambiguous: trust a percentage display, otherwise 1%.
-        let hundred = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 1.0, display: "100%")])
-        XCTAssertTrue(hundred.lowQuotaWarning)
-        XCTAssertEqual(hundred.lowestRemainingPercent, 0.0)
-
-        let onePercent = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 1.0, display: "1%")])
-        XCTAssertFalse(onePercent.lowQuotaWarning)
-        XCTAssertEqual(onePercent.lowestRemainingPercent, 99.0)
-
-        let bare = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 1.0)])
-        XCTAssertFalse(bare.lowQuotaWarning)
-        XCTAssertEqual(bare.lowestRemainingPercent, 99.0)
-
-        // used == 0 => 100% remaining.
-        let zero = StatusMerger.evaluateQuotaHealth([quotaSummary(used: 0.0)])
-        XCTAssertFalse(zero.lowQuotaWarning)
-        XCTAssertEqual(zero.lowestRemainingPercent, 100.0)
-    }
-
-    func testEvaluateQuotaHealthTracksLowestAcrossAllQuotasAndWindows() {
-        let quotas = [
-            quotaSummary(used: 40.0, id: "a", secondWindowUsed: 90.0),
-            quotaSummary(used: 0.99, id: "b")
-        ]
-        let result = StatusMerger.evaluateQuotaHealth(quotas)
-        XCTAssertTrue(result.lowQuotaWarning)
-        XCTAssertEqual(result.lowestRemainingPercent, 1.0)
-    }
-
-    func testMergePopulatesQuotaHealthFields() throws {
-        let now = Date()
-        let lowQuota = quotaSummary(used: 0.96)
-        let magpie = MagpieSnapshot(
-            online: true,
-            configuredModels: [:],
-            quotas: [lowQuota],
-            recentEvents: [],
-            tokensByAgent: [:],
-            lastEventByAgent: [:]
-        )
-
-        let snapshot = StatusMerger().merge(magpie: magpie, processes: [], hooks: [:], now: now)
-        XCTAssertTrue(snapshot.lowQuotaWarning)
-        XCTAssertEqual(snapshot.lowestRemainingPercent, 4.0)
-        XCTAssertEqual(snapshot.quotas, [lowQuota])
-
-        let healthyMagpie = MagpieSnapshot(
-            online: true,
-            configuredModels: [:],
-            quotas: [quotaSummary(used: 80.0)],
-            recentEvents: [],
-            tokensByAgent: [:],
-            lastEventByAgent: [:]
-        )
-        let healthy = StatusMerger().merge(magpie: healthyMagpie, processes: [], hooks: [:], now: now)
-        XCTAssertFalse(healthy.lowQuotaWarning)
-        XCTAssertEqual(healthy.lowestRemainingPercent, 20.0)
-
-        // Empty quota data leaves defaults intact.
-        let none = StatusMerger().merge(magpie: .empty, processes: [], hooks: [:], now: now)
-        XCTAssertFalse(none.lowQuotaWarning)
-        XCTAssertNil(none.lowestRemainingPercent)
     }
 }
 
@@ -1475,7 +949,7 @@ extension CollectorTests {
             let hooks = await server.activeEvents(now: now)
             XCTAssertEqual(hooks[.rex]?.state, .delegating)
             XCTAssertEqual(hooks[.claudeCode]?.isSubagent, true)
-            let snapshot = StatusMerger().merge(magpie: .empty, processes: [], hooks: hooks, now: now)
+            let snapshot = StatusMerger().merge(processes: [], hooks: hooks, now: now)
             XCTAssertEqual(snapshot.agents.map(\.kind), [.rex])
         }
         await server.ingest(payload: .init(agent: "rex", state: "error", toolName: "swarm"), now: now)
@@ -1508,7 +982,7 @@ extension CollectorTests {
         """)
         XCTAssertEqual(processes.first { $0.pid == 713 }?.isSubagent, true)
         XCTAssertEqual(processes.first { $0.pid == 714 }?.isSubagent, false)
-        let snapshot = StatusMerger().merge(magpie: .empty, processes: processes, hooks: [:], now: Date())
+        let snapshot = StatusMerger().merge(processes: processes, hooks: [:], now: Date())
         XCTAssertEqual(snapshot.agents.map(\.state), [.delegating, .idle])
         XCTAssertEqual(snapshot.agents.map(\.pid), [711, 714])
     }
@@ -1523,7 +997,7 @@ extension CollectorTests {
             812 811 \(cpu) 1024 node node /usr/bin/codex-mcp-server
             """)
             let hook = HookEventRecord(kind: .codex, state: .waitingApproval, expiresAt: now.addingTimeInterval(30))
-            return StatusMerger().merge(magpie: .empty, processes: rows,
+            return StatusMerger().merge(processes: rows,
                                         hooks: alert ? [.codex: hook] : [:], now: now).agents.first?.state
         }
         XCTAssertEqual(merge(cpu: 0), .idle)

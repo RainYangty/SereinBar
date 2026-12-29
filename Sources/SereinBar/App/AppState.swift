@@ -50,7 +50,6 @@ public final class AppState: ObservableObject {
         notificationsEnabled && notificationPermission.canDeliver
     }
 
-    @Published public var refreshInterval: TimeInterval = 10.0
     @Published public var isConsoleVisible: Bool = false
     @Published public var hookServerRunning: Bool = false
     @Published public var hookPort: UInt16 = 47321
@@ -68,6 +67,16 @@ public final class AppState: ObservableObject {
     @Published public private(set) var hookStatuses: [HookTarget: HookTargetStatus] = [:]
     @Published public private(set) var hookActionMessage: String?
     @Published public private(set) var hookActionIsError: Bool = false
+    @Published public private(set) var dispatchProfiles: [DispatchAgentProfile] = []
+    @Published public private(set) var mcpStatuses: [MCPDispatchTarget: MCPTargetStatus] = [:]
+
+    public var detectedMCPTargets: [MCPDispatchTarget] {
+        MCPDispatchTarget.allCases.filter { mcpStatuses[$0]?.detected == true }
+    }
+    @Published public private(set) var dispatchCLIInstalled = false
+    @Published public private(set) var dispatchActionMessage: String?
+    @Published public private(set) var dispatchActionIsError = false
+    private let dispatcher: any AgentDispatching
     public let hookHomeDirectory: URL
     public let hookApplicationsDirectory: URL
     public let hookExecutableSearchPaths: [String]
@@ -102,7 +111,6 @@ public final class AppState: ObservableObject {
 
     // MARK: Dependencies
 
-    private let magpieCollector: any MagpieCollectorProtocol
     private let hookServer: any HookServerProtocol
     private let merger: any StatusMerging
     private let updater: any ReleaseUpdating
@@ -118,17 +126,14 @@ public final class AppState: ObservableObject {
     // MARK: Private state
 
     private var monitorTask: Task<Void, Never>?
-    private var isRefreshing = false
-    private var needsFollowUpRefresh = false
-    private var lastMagpie: MagpieSnapshot = .empty
     private var didAttemptHookStart = false
     private var hookMessageClearTask: Task<Void, Never>?
+    private var dispatchMessageClearTask: Task<Void, Never>?
 
     // MARK: Init
 
     /// Designated initializer with real production defaults; tests may inject mocks.
     public init(
-        magpieCollector: any MagpieCollectorProtocol = MagpieCollector(metadataOnly: true),
         hookServer: any HookServerProtocol = HookServer(port: 47321),
         merger: any StatusMerging = StatusMerger(),
         updater: any ReleaseUpdating = GitHubReleaseUpdater(),
@@ -137,7 +142,8 @@ public final class AppState: ObservableObject {
         enableBackgroundUpdateCheck: Bool = true,
         hookHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         hookApplicationsDirectory: URL = HookInstaller.defaultApplicationsDirectory,
-        hookExecutableSearchPaths: [String]? = nil
+        hookExecutableSearchPaths: [String]? = nil,
+        dispatcher: (any AgentDispatching)? = nil
     ) {
         let defaults = UserDefaults.standard
         self.updater = updater
@@ -154,13 +160,15 @@ public final class AppState: ObservableObject {
         self.customSectorColors = Dictionary(uniqueKeysWithValues: saved.compactMap { key, value in
             AgentKind(rawValue: key).map { ($0, value) }
         })
-        self.magpieCollector = magpieCollector
         self.hookServer = hookServer
+        self.dispatcher = dispatcher ?? AgentDispatcher(hookPort: hookServer.port, homeDirectory: hookHomeDirectory,
+                                                        searchPaths: hookExecutableSearchPaths)
         self.merger = merger
         self.hookPort = hookServer.port
         launchAtLoginManager.syncIfEnabled()
         self.launchAtLoginEnabled = launchAtLoginManager.isEnabled
         refreshHookStatuses()
+        refreshDispatchState()
     }
 
     // MARK: Launch at login
@@ -193,6 +201,7 @@ public final class AppState: ObservableObject {
     }
 
     public func installHook(for target: HookTarget) {
+        defer { refreshDispatchState() }
         do {
             try HookInstaller.install(
                 target: target,
@@ -237,6 +246,7 @@ public final class AppState: ObservableObject {
     }
 
     public func uninstallHook(for target: HookTarget) {
+        defer { refreshDispatchState() }
         do {
             try HookInstaller.uninstall(target: target, homeDirectory: hookHomeDirectory)
             refreshHookStatuses()
@@ -249,6 +259,7 @@ public final class AppState: ObservableObject {
 
     /// Installs hooks/plugins only for locally detected agents.
     public func installAllHooks() {
+        defer { refreshDispatchState() }
         let detected = detectedHookTargets
         guard !detected.isEmpty else {
             refreshHookStatuses()
@@ -296,11 +307,96 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func installMCP(for target: MCPDispatchTarget) {
+        performMCPAction("已导入 \(target.displayName) MCP 调度配置，重启会话后生效") {
+            try HookInstaller.installMCP(target: target, port: hookPort, homeDirectory: hookHomeDirectory,
+                                         executableSearchPaths: hookExecutableSearchPaths)
+        }
+    }
+
+    public func uninstallMCP(for target: MCPDispatchTarget) {
+        performMCPAction("已移除 \(target.displayName) MCP 调度配置") {
+            try HookInstaller.uninstallMCP(target: target, homeDirectory: hookHomeDirectory)
+        }
+    }
+
+    public func installAllMCP() {
+        let detected = HookInstaller.detectedMCPTargets(homeDirectory: hookHomeDirectory,
+            applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
+        guard !detected.isEmpty else {
+            refreshDispatchState()
+            setDispatchActionMessage("未检测到可导入 MCP 调度的本地 Agent", isError: true)
+            return
+        }
+        performMCPAction("已一键导入 \(detected.count) 个 Agent 的 MCP 调度配置") {
+            for target in detected {
+                try HookInstaller.installMCP(target: target, port: hookPort, homeDirectory: hookHomeDirectory,
+                                             executableSearchPaths: hookExecutableSearchPaths)
+            }
+        }
+    }
+
+    private func performMCPAction(_ message: String, action: () throws -> Void) {
+        do {
+            try action()
+            setDispatchActionMessage(message, isError: false)
+        } catch {
+            setDispatchActionMessage("MCP 配置失败：\(error.localizedDescription)", isError: true)
+        }
+        refreshDispatchState()
+        refreshHookStatuses()
+    }
+
+    public func refreshDispatchState() {
+        mcpStatuses = HookInstaller.allMCPStatuses(homeDirectory: hookHomeDirectory,
+            applicationsDirectory: hookApplicationsDirectory, executableSearchPaths: hookExecutableSearchPaths)
+        dispatchCLIInstalled = HookInstaller.isDispatchCLIInstalled(homeDirectory: hookHomeDirectory)
+        Task { dispatchProfiles = await dispatcher.availableAgents() }
+    }
+
+    public func setDispatchAgentEnabled(_ enabled: Bool, slug: String) {
+        Task {
+            await dispatcher.setAgentEnabled(enabled, slug: slug)
+            refreshDispatchState()
+        }
+    }
+
+    public func cancelDispatchTask(id: String) {
+        Task { _ = await dispatcher.cancelTask(id: id) }
+    }
+
+    public func installDispatchTools() {
+        do {
+            try HookInstaller.installDispatchTools(port: hookPort, homeDirectory: hookHomeDirectory,
+                                                   executableSearchPaths: hookExecutableSearchPaths)
+            setDispatchActionMessage("已安装派发工具", isError: false)
+        } catch {
+            setDispatchActionMessage("安装失败：\(error.localizedDescription)", isError: true)
+        }
+        refreshDispatchState()
+    }
+
+    private func setDispatchActionMessage(_ message: String, isError: Bool) {
+        dispatchActionMessage = message
+        dispatchActionIsError = isError
+        dispatchMessageClearTask?.cancel()
+        dispatchMessageClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.dispatchActionMessage = nil
+        }
+    }
+
+    public var mcpConfigSnippet: String {
+        HookInstaller.mcpConfigSnippet(port: hookPort, homeDirectory: hookHomeDirectory,
+                                       executableSearchPaths: hookExecutableSearchPaths)
+    }
+
     // MARK: Monitoring lifecycle
 
-    /// Starts the hook server (once) and begins the periodic refresh loop.
     public func startMonitoring() {
         guard monitorTask == nil else { return }
+        refreshDispatchState()
         refreshNotificationPermission()
 
         if becomeActiveObserver == nil {
@@ -311,6 +407,7 @@ public final class AppState: ObservableObject {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshHookStatuses()
+                    self?.refreshDispatchState()
                     await self?.syncNotificationPermission()
                 }
             }
@@ -329,20 +426,19 @@ public final class AppState: ObservableObject {
         }
 
         monitorTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.startHookServerIfNeeded()
-                await self.performRefresh()
-                let delay = max(0.25, self.refreshInterval)
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            }
+            guard let self, !Task.isCancelled else { return }
+            await self.startHookServerIfNeeded()
+            guard !Task.isCancelled else { return }
+            await self.applyHooksImmediately()
         }
     }
 
-    /// Cancels the refresh loop and stops the hook server.
     public func stopMonitoring() {
         monitorTask?.cancel()
         monitorTask = nil
+        mergeGeneration += 1
+        expiryTask?.cancel()
+        expiryTask = nil
         updateTask?.cancel()
         updateTask = nil
         if let becomeActiveObserver {
@@ -351,6 +447,8 @@ public final class AppState: ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
+            await self.dispatcher.setOnChange(nil)
+            await self.hookServer.setOnEvent(nil)
             await self.hookServer.stop()
             self.hookServerRunning = false
             self.didAttemptHookStart = false
@@ -402,10 +500,11 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(updater.releasesPageURL)
     }
 
-    /// Triggers an immediate collection cycle without waiting for the timer.
     public func refreshNow() {
         Task { [weak self] in
-            await self?.performRefresh()
+            self?.refreshHookStatuses()
+            self?.refreshDispatchState()
+            await self?.applyHooksImmediately()
         }
     }
 
@@ -413,6 +512,10 @@ public final class AppState: ObservableObject {
         guard !hookServerRunning, !didAttemptHookStart else { return }
         didAttemptHookStart = true
         do {
+            if let server = hookServer as? HookServer { await server.setDispatcher(dispatcher) }
+            await dispatcher.setOnChange { [weak self] in
+                Task { @MainActor in await self?.applyHooksImmediately() }
+            }
             await hookServer.setOnEvent { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.applyHooksImmediately()
@@ -438,42 +541,39 @@ public final class AppState: ObservableObject {
         mergeGeneration += 1
         let generation = mergeGeneration
         let hooks = await hookServer.activeEventRecords(now: Date())
-        guard generation == mergeGeneration else { return }
+        let dispatched = await dispatcher.activeAndRecentTasks(now: Date(), recentWindow: StatusMerger.dispatchWindow)
+        guard generation == mergeGeneration, !Task.isCancelled else { return }
         let now = Date()
-        let merged = merger.merge(magpie: lastMagpie, processes: [], hooks: hooks, now: now, hookOnly: true)
+        let merged = merger.merge(processes: [], hooks: hooks, now: now,
+                                  hookOnly: true, dispatchedTasks: dispatched)
         let previous = snapshot
-        publish(merged, now: now)
+        let hookExpiry = hooks.lazy.map(\.expiresAt).filter { $0 > now }.min()
+        let dispatchExpiry = dispatched.lazy.filter { !$0.status.isActive }
+            .compactMap { $0.finishedAt?.addingTimeInterval(StatusMerger.dispatchWindow) }
+            .filter { $0 > now }.min()
+        publish(merged, now: now, hookExpiry: hookExpiry, dispatchExpiry: dispatchExpiry)
         notifyIfNeeded(previous: previous, current: snapshot)
     }
 
-    private func publish(_ merged: DashboardSnapshot, now: Date) {
+    private func publish(_ merged: DashboardSnapshot, now: Date, hookExpiry: Date?, dispatchExpiry: Date?) {
         var displayed = merged
-        displayed.agents = completionTracker.update(merged.agents, now: now)
+        displayed.agents = completionTracker.update(merged.agents, now: now).map { item in
+            guard item.state == .completed else { return item }
+            var flash = item
+            flash.childAgents = merged.agents.first { $0.id == item.id }?.childAgents ?? []
+            return flash
+        }
         snapshot = displayed
         expiryTask?.cancel()
         expiryTask = nil
-        guard let deadline = completionTracker.nextExpiry else { return }
+        guard let deadline = [completionTracker.nextExpiry, hookExpiry, dispatchExpiry]
+            .compactMap({ $0 }).min() else { return }
         expiryTask = Task { [weak self] in
             let delay = max(0, deadline.timeIntervalSinceNow)
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
-            self?.publish(merged, now: Date())
+            await self?.applyHooksImmediately()
         }
-    }
-
-    private func performRefresh() async {
-        if isRefreshing {
-            needsFollowUpRefresh = true
-            return
-        }
-        isRefreshing = true
-        defer { isRefreshing = false }
-
-        repeat {
-            needsFollowUpRefresh = false
-            lastMagpie = await magpieCollector.collect()
-            await applyHooksImmediately()
-        } while needsFollowUpRefresh
     }
 
     // MARK: Agent activation
@@ -706,20 +806,27 @@ public final class AppState: ObservableObject {
         }
     }
 
+    static func notificationTitle(for agent: AgentStatusItem) -> String {
+        let label = agent.normalizedSessionTitle.map { title in
+            let shortTitle = title.count > 28 ? String(title.prefix(27)) + "…" : title
+            return "（\(shortTitle)）"
+        } ?? " "
+        let action = agent.state == .waitingApproval ? "等待你的批准" : "执行出错"
+        return "SereinBar · \(agent.name)\(label)\(action)"
+    }
+
     private func deliver(_ alerts: [AgentStatusItem]) async {
         let status = await notificationManager.permissionStatus()
         notificationPermission = status
         guard status.canDeliver else { return }
 
         for agent in alerts {
-            let title: String
+            let title = Self.notificationTitle(for: agent)
             let body: String
             switch agent.state {
             case .waitingApproval:
-                title = "SereinBar · \(agent.name) 等待你的批准"
                 body = agent.detail ?? "请前往对应工具确认并放行操作。"
             case .error:
-                title = "SereinBar · \(agent.name) 执行出错"
                 body = agent.detail ?? "Agent 报告了一个错误。"
             default:
                 continue

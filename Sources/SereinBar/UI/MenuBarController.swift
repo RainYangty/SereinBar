@@ -16,13 +16,18 @@ import SwiftUI
 @MainActor
 enum MenuBarStatusText {
     static func tooltip(for appState: AppState) -> String {
-        let agents = appState.displayedRingAgents
-        var parts = agents.map { "\($0.name) · \($0.state.displayLabel)" }
-        if parts.isEmpty { parts.append("No active agents") }
-        if let lowest = appState.snapshot.lowestRemainingPercent {
-            let label = appState.snapshot.lowQuotaWarning ? "Low quota" : "Lowest quota"
-            parts.append("\(label) · \(PercentFormatter.remaining(lowest)) remaining")
+        tooltip(for: appState.displayedRingAgents, snapshot: appState.snapshot)
+    }
+
+    static func tooltip(for agents: [AgentStatusItem], snapshot: DashboardSnapshot) -> String {
+        let badges = AgentStatusItem.sessionBadges(for: agents)
+        var parts = agents.map { agent in
+            let badge = badges[agent.id].map { "（\($0.text)）" }
+            let count = agent.childAgents.count
+            let delegation = count == 0 ? "" : " [↳ \(count) subagent\(count == 1 ? "" : "s")]"
+            return "\(agent.name)\(badge ?? " ")· \(agent.state.displayLabel)\(delegation)"
         }
+        if parts.isEmpty { parts.append("No active agents") }
         return (["SereinBar"] + parts).joined(separator: "\n")
     }
 }
@@ -169,8 +174,7 @@ public final class MenuBarController: NSObject {
     private func configureStatusItem() {
         guard let button = statusItem.button else { return }
 
-        button.image = MenuBarRingRenderer.image(agents: appState.displayedRingAgents,
-                                                  lowQuotaWarning: appState.snapshot.lowQuotaWarning)
+        button.image = MenuBarRingRenderer.image(agents: appState.displayedRingAgents)
         button.title = ""
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
@@ -209,21 +213,19 @@ public final class MenuBarController: NSObject {
         statusItem.length = 38
         guard let button = statusItem.button else { return }
         button.toolTip = MenuBarStatusText.tooltip(for: appState)
-        button.image = MenuBarRingRenderer.image(agents: appState.displayedRingAgents,
-                                                  lowQuotaWarning: appState.snapshot.lowQuotaWarning)
+        button.image = MenuBarRingRenderer.image(agents: appState.displayedRingAgents)
         updateRingAnimationTimer()
     }
 
     private func updateRingAnimationTimer() {
-        let shouldAnimate = !appState.displayedRingAgents.isEmpty || appState.snapshot.lowQuotaWarning
+        let shouldAnimate = !appState.displayedRingAgents.isEmpty
         if shouldAnimate {
             guard ringAnimationTimer == nil else { return }
             let timer = Timer(timeInterval: MenuBarRingRenderer.frameInterval, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.statusItem.button?.image = MenuBarRingRenderer.image(
-                        agents: self.appState.displayedRingAgents,
-                        lowQuotaWarning: self.appState.snapshot.lowQuotaWarning
+                        agents: self.appState.displayedRingAgents
                     )
                 }
             }
@@ -281,6 +283,7 @@ public final class MenuBarController: NSObject {
         reopenGuard = ConsoleReopenGuard()
         appState.refreshNotificationPermission()
         appState.refreshHookStatuses()
+        appState.refreshDispatchState()
         currentFrame = target
         let startFrame = target.offsetBy(dx: 0, dy: 12)
         panel.ignoresMouseEvents = false

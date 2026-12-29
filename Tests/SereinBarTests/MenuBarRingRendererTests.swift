@@ -8,7 +8,7 @@ final class MenuBarRingRendererTests: XCTestCase {
         XCTAssertEqual(MenuBarRingRenderer.frameInterval, 1.0 / 24)
         let item = AgentStatusItem(id: "a", kind: .codex, name: "A", state: .completed)
         for (time, alpha) in [(0.125, 1.0), (0.375, 0.22), (0.625, 1.0)] {
-            let image = MenuBarRingRenderer.image(agents: [item], lowQuotaWarning: false, time: time)
+            let image = MenuBarRingRenderer.image(agents: [item], time: time)
             // Draw into explicit sRGB to avoid TIFF device-profile conversions.
             let context = try XCTUnwrap(CGContext(data: nil, width: 68, height: 56, bitsPerComponent: 8,
                                                   bytesPerRow: 68 * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -40,7 +40,6 @@ final class MenuBarRingRendererTests: XCTestCase {
             }
             let image = MenuBarRingRenderer.image(
                 agents: agents,
-                lowQuotaWarning: count == 0,
                 time: 1.25
             )
             XCTAssertTrue(image.isValid)
@@ -52,7 +51,7 @@ final class MenuBarRingRendererTests: XCTestCase {
     @MainActor
     func testCompleteCenterArtworkDuringRotationAndAlertLock() throws {
         func center(_ items: [AgentStatusItem], at time: Double) throws -> [UInt8] {
-            let image = MenuBarRingRenderer.image(agents: items, lowQuotaWarning: false, time: time)
+            let image = MenuBarRingRenderer.image(agents: items, time: time)
             let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
             var alpha: [UInt8] = []
             for y in (7 * bitmap.pixelsHigh / 28)..<(21 * bitmap.pixelsHigh / 28) {

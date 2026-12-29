@@ -55,7 +55,7 @@ final class SessionStatusTests: XCTestCase {
         XCTAssertEqual(hooks.count, 2)
         var allocator = ActiveSlotAllocator()
         let merger = StatusMerger()
-        let first = merger.merge(magpie: .empty, processes: [], hooks: hooks, now: start)
+        let first = merger.merge(processes: [], hooks: hooks, now: start)
         let slots = allocator.allocate(liveAgents: first.agents)
         XCTAssertEqual(slots.map(\.id), ["antigravity:conv-2", "antigravity:conv-1"])
         XCTAssertEqual(slots.map(\.state), [.waitingApproval, .running])
@@ -64,7 +64,7 @@ final class SessionStatusTests: XCTestCase {
 
         let process = ProcessAgentObservation(kind: .antigravity, pid: 42, isActive: true,
                                               observedState: .waitingApproval, sessionId: "conv-1")
-        let merged = merger.merge(magpie: .empty, processes: [process], hooks: hooks, now: start)
+        let merged = merger.merge(processes: [process], hooks: hooks, now: start)
         let updated = allocator.allocate(liveAgents: merged.agents)
         XCTAssertEqual(updated.map(\.id), slots.map(\.id))
         XCTAssertEqual(updated.map(\.source), [.hook, .merged])

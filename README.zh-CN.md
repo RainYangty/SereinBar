@@ -10,11 +10,12 @@ SereinBar 可识别 **30 个 AI 代理类别**，并为其配备专属品牌图�
 Antigravity、OpenCode、Gemini CLI、Cursor、Windsurf、GitHub Copilot CLI、Cline、Qwen Code、
 Droid、Zed、DeepSeek Harness、Kimi Code、MiniMax Code、Devin、Goose、Pi、Crush、OpenClaw、
 Grok、Mistral Vibe、JetBrains Air、Qoder、CodeBuddy、Hermes Agent、VS Code、Rex 与 Magpie ——
-并内置**一键 Hook / 插件自动导入器**，覆盖 11 个可自动导入的目标。
+并内置**一键 Hook / 插件自动导入器**（11 个目标）、**本地 Agent 转发调度中心**（MCP 服务端 + CLI，
+无需额外 API Key）、可读的**任务标题**以及可点击展开的**父子代理树**。
 
-SereinBar 采用**纯 Hook 驱动**架构：各个代理主动将它们自己的生命周期事件
+SereinBar 采用**100% 事件驱动**架构：各个代理主动将它们自己的生命周期事件
 （`running`、`tool_calling`、`delegating`、`waitingApproval`、`idle`、`error`）上报到
-本机回环的 HTTP 监听端口，应用只渲染当前活跃的代理。
+本机回环的 HTTP 监听端口，转发任务也会推送状态变化，应用只渲染当前活跃的代理。
 空闲和离线的代理会被自动省略；当没有任何代理在运行时，控制台显示 sparkles 空状态，
 环形指示器也显示同一符号。项目不包含 Notch HUD，也没有任何第三方依赖 —— 仅使用
 Foundation、AppKit、SwiftUI、Network 和 UserNotifications。
@@ -31,9 +32,14 @@ Foundation、AppKit、SwiftUI、Network 和 UserNotifications。
 （`Contents/Resources/serein-bar/`），因此**无需手动复制、克隆或安装脚本**。
 
 1. 打开 **SereinBar → 设置**（控制台底部操作栏中的齿轮按钮）。
-2. 找到 **Hook / 插件导入** 卡片。SereinBar 会自动检测这台 Mac 上安装了哪些受支持的 Agent
+2. 展开 **Hook / 插件导入** 卡片。SereinBar 会自动检测这台 Mac 上安装了哪些受支持的 Agent
    （配置目录、`PATH` 中的命令行工具，或 `/Applications` 中的应用），并**只列出本地检测到的选项**。
 3. 点击单个 Agent 的 **导入** / **更新**，或点击 **全部导入**，一次性配置所有已检测到的 Agent。
+
+设置页的卡片都是**可折叠**的，并用 `n/m` 徽标汇总状态：**Hook / 插件导入** 卡片显示
+`已导入/已检测`（Hook 仍待信任时还会显示橙色告警点）；**Agent 转发调度** 卡片显示本地 CLI 的
+`已启用/已安装`，并附带 `MCP 已接入/已检测` 徽标（详见
+[内置本地 Agent 转发调度](#内置本地-agent-转发调度mcp--cli无需额外-api-key)）。
 
 每次导入都是安全且可撤销的：
 
@@ -54,12 +60,12 @@ Foundation、AppKit、SwiftUI、Network 和 UserNotifications。
 | 3 | **Codex** | `~/.codex/hooks.json` | Codex 0.177+ 新增 Hook 需要一次性信任确认（见下文） |
 | 4 | **OpenCode** | `~/.config/opencode/plugins/serein-bar.js` | 零依赖原生 ESM 插件 —— 无需上报脚本 |
 | 5 | **Gemini CLI** | `~/.gemini/settings.json` | `SessionStart`、`BeforeAgent`、`BeforeTool`、`AfterTool`、`Notification`、`AfterAgent`、`SessionEnd` |
-| 6 | **Cursor** | `~/.cursor/hooks.json` | `beforeSubmitPrompt`、`preToolUse`、`postToolUse`、`stop` |
+| 6 | **Cursor** | `~/.cursor/hooks.json` | `sessionStart`、`beforeSubmitPrompt`、`beforeShellExecution` / `afterShellExecution`、`beforeMCPExecution` / `afterMCPExecution`、`beforeReadFile`、`afterFileEdit`、`stop`、`sessionEnd` |
 | 7 | **Windsurf** | `~/.codeium/windsurf/hooks.json` | `pre_user_prompt`、`pre_run_command` / `post_run_command`、`pre_write_code` / `post_write_code`、`post_cascade_response` |
 | 8 | **GitHub Copilot CLI** | `~/.copilot/hooks/serein-bar.json` | 支持 `userPromptSubmitted`、`preToolUse`、`postToolUse`、`agentStop`、`subagentStop`、`errorOccurred`、`sessionEnd` |
-| 9 | **Cline** | `~/Documents/Cline/Hooks/` | 生成可执行的 `TaskStart`、`PreToolUse`、`PostToolUse`、`TaskComplete` Hook 脚本；绝不覆盖用户自行编写的脚本 |
-| 10 | **Qwen Code** | `~/.qwen/settings.json` | Claude 风格的生命周期 Hook 集合 |
-| 11 | **Droid** | `~/.factory/settings.json` | Claude 风格的生命周期 Hook 集合 |
+| 9 | **Cline** | `~/Documents/Cline/Hooks/` | 生成可执行的 `TaskStart`、`TaskResume`、`PreToolUse`、`PostToolUse`、`TaskComplete`、`TaskCancel` Hook 脚本；绝不覆盖用户自行编写的脚本 |
+| 10 | **Qwen Code** | `~/.qwen/settings.json` | `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`、`SessionEnd` |
+| 11 | **Droid** | `~/.factory/settings.json` | `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`、`SessionEnd` |
 
 对于基于 Hook 的目标，SereinBar 还会把共享上报器安装到
 `~/.config/serein-bar/report_status.py`（权限 `755`）；OpenCode 则使用其自包含的 ESM 插件。
@@ -70,6 +76,114 @@ Codex CLI `0.177+` 将 Hook 保存在 `~/.codex/hooks.json` 中，并需要一�
 Hook 服务端提供专属品牌图标 —— 包括 Zed、DeepSeek Harness、Kimi Code、MiniMax Code、Devin、
 Goose、Pi、Crush、OpenClaw、Grok、Mistral Vibe、JetBrains Air、Qoder、CodeBuddy、
 Hermes Agent、VS Code、Rex、Magpie 等。
+
+## 内置本地 Agent 转发调度（MCP + CLI，无需额外 API Key）
+
+`SereinBar.app` v0.2.0+ 同时还是一个**本地 Agent 转发调度中心**
+（`Sources/SereinBar/Dispatch/AgentDispatcher.swift`），复用同一个回环端口
+`127.0.0.1:47321`。它直接唤起这台 Mac 上**已经安装并登录**的编程 Agent CLI —— 每个 CLI 都沿用
+自己本地的登录与配置，因此**不需要任何额外的 API Key**。
+
+- **可调度的 Agent**：`codex`、`claude`、`opencode`、`deepseek`（DeepSeek Harness，可执行文件
+  `dsh`）、`gemini`、`copilot`、`cursor`（`cursor-agent`）、`qwen`、`droid`、`goose`、`grok`、
+  `kimi`。只有应用搜索路径（`PATH`、`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等）
+  中确实存在的可执行文件才会被列出。
+- **保护机制**：设置中的逐 Agent 启用（白名单）开关（持久化到 `UserDefaults`）、递归深度保护
+  （`0…2`，通过 `SEREIN_DISPATCH_DEPTH` 传给子进程）、超时（10–3600 秒，默认 600 秒）、
+  实时停止 / 取消，以及最多保留 100 条记录的有限历史，已结束的任务还会在控制台多停留 12 秒。
+- **父子环境注入**：被派发的子进程会继承 `SEREIN_HOOK_PORT`、`SEREIN_TASK_TITLE`、
+  `SEREIN_DISPATCH_TASK_ID`、`SEREIN_DISPATCH_DEPTH`、`SEREIN_PARENT_AGENT` 与
+  `SEREIN_PARENT_SESSION`，因此它自己的 Hook 事件会直接挂到调用方之下。
+- **双入口**，均随应用打包在 `SereinBar.app/Contents/Resources/serein-bar/` 中：
+  - **零依赖 stdio MCP 服务端**：`scripts/serein_mcp.py`，提供 `serein_list_agents`、
+    `serein_dispatch_agent`、`serein_list_tasks`、`serein_task_status`、`serein_cancel_task`
+    五个工具。Antigravity 会通过 `mcp_config.json`（`serein-bar-dispatch`）与
+    `skills/serein-dispatch/SKILL.md` 自动完成接线。
+  - **独立 CLI 封装**：`scripts/serein_dispatch.py`，由设置中的 **安装 CLI / 更新 CLI** 按钮
+    安装为 `~/.local/bin/serein-dispatch`（两个脚本的共享副本位于 `~/.config/serein-bar/`），
+    提供 `agents`、`run`、`list`、`status`、`wait`、`cancel` 子命令：
+
+```sh
+serein-dispatch agents
+serein-dispatch run --agent codex --title "Review diff" --cwd "$(pwd)" --mode readonly --prompt "..."
+serein-dispatch run --async --agent claude --title "Write tests" --mode edit --prompt "..." --json
+serein-dispatch wait <task-id>
+serein-dispatch cancel <task-id>
+```
+
+### 转发调度 HTTP API
+
+| 路由 | 方法 | 用途 |
+|---|---|---|
+| `/dispatch/agents` | `GET` | 列出可调度的 Agent 及其可执行文件路径与启用状态 |
+| `/dispatch/run` | `POST` | 启动任务（`agent`、`prompt`，可选 `title`、`cwd`、`mode`、`model`、`timeoutSeconds`、`wait`、`parentAgent`、`parentSessionId`、`parentSessionTitle`、`depth`） |
+| `/dispatch/tasks` | `GET` | 列出进行中与最近的任务（`?activeOnly=1` 只返回运行中 / 排队中） |
+| `/dispatch/tasks/<id>` | `GET` | 查询单个任务（`?wait=1&timeout=…` 会长轮询直到任务结束） |
+| `/dispatch/tasks/<id>/cancel` | `POST` | 停止运行中的任务（先 SIGTERM，1.5 秒后 SIGKILL） |
+
+调度路由只接受本机客户端 —— 任何 `Origin` 请求头或非回环的 `Host` 都会返回 403；未知或未安装的
+Agent 返回 404，被禁用的 Agent 返回 403，空提示词、不存在的目录或超出 `0…2` 的深度返回 400。
+
+### 一键 MCP 调度自动导入（10 个目标）
+
+设置中的 **Agent 转发调度** 卡片可为最多 **10 个本地检测到的目标**导入、更新或移除
+`serein-bar-dispatch` MCP 服务，并在标题旁显示 `MCP 已接入/已检测` 形式的 `n/m` 徽标：
+
+| # | Agent | MCP 配置 |
+|---|---|---|
+| 1 | **Antigravity** | `~/.gemini/config/plugins/serein-bar/mcp_config.json`（附 `skills/serein-dispatch/SKILL.md` 与两个调度脚本） |
+| 2 | **Claude Code** | `~/.claude.json` |
+| 3 | **Codex** | `~/.codex/config.toml`（受管理的 `[mcp_servers.serein-bar-dispatch]` 代码块） |
+| 4 | **OpenCode** | `~/.config/opencode/opencode.json`（`mcp` 键，本地命令数组） |
+| 5 | **Gemini CLI** | `~/.gemini/settings.json` |
+| 6 | **Cursor** | `~/.cursor/mcp.json` |
+| 7 | **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
+| 8 | **GitHub Copilot CLI** | `~/.copilot/mcp-config.json` |
+| 9 | **Qwen Code** | `~/.qwen/settings.json` |
+| 10 | **Droid** | `~/.factory/mcp.json` |
+
+所有写入都会合并、保持幂等：同级的其他 MCP 服务与无关的用户设置会被完整保留，**更新** 只替换
+SereinBar 自己的条目，`×` 按钮只移除该条目。同一张卡片还提供 **安装 CLI / 更新 CLI** 以及
+**复制 MCP 配置**（可直接粘贴到任意其他 MCP 客户端的服务端片段）。
+
+## 可读的任务标题
+
+控制台胶囊、菜单栏提示文字和桌面通知都会显示真实的任务 / 对话标题，而不再是一串 8 位会话 ID。
+上报器会按优先级从各 Agent 自己的本地元数据中解析标题：
+
+| Agent | 标题来源 |
+|---|---|
+| **Antigravity** | `~/.gemini/antigravity/annotations/<conversation-id>.pbtxt`，其次 `conversation_summaries.db`（`title`） |
+| **Codex** | `~/.codex/state_*.sqlite`（`threads.name`，其次 `threads.title`），其次 `session_index.jsonl`（`thread_name`） |
+| **GitHub Copilot CLI** | `~/.copilot/session-store.db`（`sessions.summary`），其次 `session-state/<id>/workspace.yaml` |
+| **Claude Code** | JSONL 会话记录（`custom-title`、`summary`，最后取第一条用户消息） |
+| **OpenCode** | 原生 ESM 插件会抓取会话标题并随每个事件上报 |
+| **任意 Agent** | Hook 负载中显式的 `sessionTitle` / `session_title` / `taskTitle` / `conversationTitle` / `threadName` / `title`，上报脚本的 `--title`，或环境变量 `SEREIN_TASK_TITLE` |
+
+转发任务使用其 `title`（或提示词第一行）作为子任务标题，且真实的标题会覆盖启发式回退结果。
+当 Agent 暂时没有标题时，SereinBar 会回退到**工作区文件夹名称**，只有在任务无标题且文件夹名
+存在歧义时才以等宽胶囊显示 8 位会话短 ID。同一 Agent 下的重复标题会用会话 ID 的后 4 位加以区分。
+标题按会话缓存（因此在 Hook 过期与完成提示动画之后依然保留），并会被规范化为单行、最长 80 字符。
+
+## 可点击展开的父子代理树
+
+存在活跃或刚刚结束的子代理时，父卡片会显示 `↳ N ▾` 胶囊；点击即可在父卡片下方展开子树：
+
+- 弯曲的分支连线按子任务状态着色（运行中为紫色，等待审批或出错为红色，已完成为绿色）；
+- 子胶囊带有自己的品牌图标、标题徽标、动态状态文案、运行中的耗时计时器，以及针对通过 SereinBar
+  派发的任务的**停止**按钮；
+- 已完成的子任务显示静态的绿色完成圆环 —— 不会旋转。
+
+父子关系会被自动识别：
+
+- 通过转发调度中心派发的任务（`SEREIN_PARENT_AGENT` / `SEREIN_PARENT_SESSION` /
+  `SEREIN_DISPATCH_TASK_ID`）；
+- 依赖宿主环境变量推断出的跨 Agent 或不同会话子进程（`ANTIGRAVITY_CONVERSATION_ID`、
+  `CODEX_THREAD_ID`、`CLAUDE_SESSION_ID`、`OPENCODE_SESSION_ID`）；
+- 原生子代理数据库 —— Antigravity 的 `conversation_summaries.db`
+  （`parent_conversation_id`、`conversation_parents`）与第 0 步 protobuf 元数据，以及 Codex 的
+  `state_*.sqlite`（`thread_spawn_edges`、`attached_thread_parent_id`）；
+- Hook 负载中显式的 `parentAgent` / `parentSessionId` 标记。
 
 ## 不知道怎么安装配置？直接交给 AI！（可选）
 
@@ -151,36 +265,39 @@ SereinBar 可从 `RainYangty/SereinBar` 的 [GitHub Releases](https://github.com
 ```
 Sources/SereinBar/
 ├── App/
-│   ├── AppState.swift          @MainActor ObservableObject：刷新循环、Hook 接线、合并、通知
+│   ├── AppState.swift          @MainActor ObservableObject：事件接线、合并、转发状态、通知
 │   └── SereinBarApp.swift @main NSApplication (.accessory) + AppDelegate
 ├── Models/
-│   ├── AgentModels.swift       AgentKind（30 个代理类别 + 别名）、AgentRunState、AgentStatusItem、HookEventPayload、DashboardSnapshot、配额
+│   ├── AgentModels.swift       AgentKind（30 个代理类别 + 别名）、AgentRunState、AgentStatusItem、HookEventPayload、DashboardSnapshot
 │   ├── ActiveSlotAllocator.swift、CompletionFlashTracker.swift、LivelyStatusCopy.swift
 ├── Protocols/
 │   └── CollectorProtocols.swift  采集器 / 服务端 / 合并器协议 + 快照 DTO
 ├── Collectors/
-│   ├── HookServer.swift        供代理 Hook 使用的回环 HTTP 服务端（默认 127.0.0.1:47321）
-│   ├── StatusMerger.swift      将 Hook 事件与网关元数据合并为 DashboardSnapshot
-│   ├── HookInstaller.swift     本地 Agent 检测 + 一键 Hook / 插件自动导入器
-│   │                           （11 个目标：导入 / 更新 / 移除）+ 可复制片段
-│   ├── MagpieCollector.swift   仅读取元数据的 Magpie 状态（在线情况、今日 token 数、配额告警）
+│   ├── HookServer.swift        供代理 Hook、任务标题与 /dispatch 路由使用的回环 HTTP 服务端（默认 127.0.0.1:47321）
+│   ├── StatusMerger.swift      将 Hook 事件与转发任务合并为 DashboardSnapshot（父子树）
+│   ├── HookInstaller.swift     本地 Agent 检测 + 一键 Hook / 插件导入器（11 个目标）与 MCP 调度导入器
+│   │                           （10 个目标）+ CLI 安装器 + 可复制片段
 │   └── ProcessProbe.swift      旧版进程探测逻辑，实时模式下不使用（仅测试使用）
+├── Dispatch/
+│   └── AgentDispatcher.swift   本地 Agent 转发调度中心：CLI 目录、逐 Agent 启用列表、深度保护、
+│                               超时、取消、实时输出尾部、父子环境注入
 ├── UI/
 │   ├── MenuBarController.swift   NSStatusItem 实时环形指示器、弹出式控制台、右键菜单
-│   ├── DashboardView.swift       代理控制台 + 设置 / Hook 导入 / 更新视图
+│   ├── DashboardView.swift       代理控制台、子代理树 + 可折叠的设置 / 导入 / 更新卡片
 │   └── VisualEffects.swift       玻璃特效、品牌图标、格式化工具
 └── Updates/
     └── ReleaseUpdater.swift      GitHub Releases 更新程序：语义化版本、SHA-256 与代码签名校验
-Tests/SereinBarTests/       针对 Hook、合并器、安装器、更新器、UI 辅助功能的单元测试
+Tests/SereinBarTests/       针对 Hook、标题、合并器、转发调度、安装器、MCP 导入、更新器、UI 辅助功能的单元测试
 Scripts/build_app.sh             release 构建 + ad-hoc 签名的 .app 包（将 serein-bar 打包进 Resources）
-Plugins/serein-bar/        Hook 上报器子模块，随 SereinBar.app 打包以支持一键导入
+Plugins/serein-bar/        Hook 上报器 + 调度 MCP 服务端 / CLI 子模块，随 SereinBar.app 打包
 ```
 
-1. `HookServer` 会保留活跃 Hook 记录 600 秒、错误记录 60 秒、idle/completed 事件 15 秒。`Stop` 会立刻替换掉对应的活跃记录。
-2. `StatusMerger` 会隐藏子代理行，并把它们的父代理显示为 delegating，直到所有子代理结束；审批状态具有最高优先级。父会话 ID 能在 Hook 过期或存在并发会话时让同一个父代理保持在同一个槽位上。
-3. 刷新每秒执行一次，并在收到 Hook 后立即触发一次。实时模式只读取 Hook 事件以及仅含元数据的 Magpie 状态。
-4. `AppState` 发布 `DashboardSnapshot`，环形指示器与控制台随之响应式更新；当以 `.app` 包的形式运行时，进入 `waitingApproval` / `error` 状态的转换会发送一条 UserNotification。
-5. `HookInstaller` 检测本地已安装的 Agent（配置目录、`PATH` 中的命令行工具、`/Applications`），并为 11 个受支持目标合并、更新或移除 SereinBar 管理的 Hook；它直接从 `Contents/Resources/serein-bar/` 读取内置插件。
+1. `HookServer` 会保留活跃 Hook 记录 600 秒、错误记录 60 秒、idle/completed 事件 15 秒。`Stop` 会立刻替换掉对应的活跃记录；任务标题按会话缓存，因此在过期与完成提示之后仍然保留。
+2. `StatusMerger` 会把子代理（Hook 子代理、转发任务与原生子代理会话）归并到父代理之下，并让父代理保持 delegating 直到所有子代理结束；审批状态具有最高优先级。父会话 ID 能在 Hook 过期或存在并发会话时让同一个父代理保持在同一个槽位上。
+3. SereinBar 完全事件驱动：本地 Hook 事件和转发状态变化会立即刷新面板。只为最近一次 Hook 到期、完成提示结束或派发结果展示满 12 秒安排单个定时器；空闲时既不轮询也没有任何常驻定时器。
+4. `AppState` 发布 `DashboardSnapshot`，环形指示器与控制台随之响应式更新；当以 `.app` 包的形式运行时，进入 `waitingApproval` / `error` 状态的转换会发送一条 UserNotification（标题中带有任务名）。
+5. `HookInstaller` 检测本地已安装的 Agent（配置目录、`PATH` 中的命令行工具、`/Applications`），为 11 个受支持目标合并、更新或移除 SereinBar 管理的 Hook，并为 10 个受支持的 MCP 目标写入 `serein-bar-dispatch` 条目；它直接从 `Contents/Resources/serein-bar/` 读取内置插件。
+6. `AgentDispatcher` 通过 `/dispatch/*` 路由唤起本机已安装的 Agent CLI，执行启用状态、递归深度与超时约束，支持取消正在运行的进程，并导出父级上下文让子任务挂在调用方之下。
 
 `AppState` 通过初始化器接收其协作对象，以便测试注入 mock。
 `notificationsEnabled` 与环形指示器的扇区配色会持久化保存在 `UserDefaults.standard` 中。
@@ -202,6 +319,7 @@ install -m 755 Plugins/serein-bar/scripts/report_status.py ~/.config/serein-bar/
 - **Claude Code**：把 Claude Code 片段合并进 `~/.claude/settings.json`。
 - **Gemini CLI / Cursor / Windsurf / GitHub Copilot CLI / Cline / Qwen Code / Droid**：把对应 Hook 合并进上方列出的目标路径（或直接交给内置导入器）；**OpenCode** 只需 `~/.config/opencode/plugins/serein-bar.js`。
 - **DeepSeek（`dsh`）**：在你的 `dsh` Hook 配置中注册同样的命令，并加上 `--agent deepseekHarness`。
+- **转发调度（无界面环境）**：把 `Plugins/serein-bar/scripts/serein_dispatch.py` 与 `serein_mcp.py` 复制到 `~/.config/serein-bar/`（权限 `755`），再把 MCP 客户端指向 `~/.config/serein-bar/serein_mcp.py`；设置卡片也会自动安装 `~/.local/bin/serein-dispatch` 封装脚本。
 
 ### Codex Hook 信任机制
 
@@ -218,7 +336,7 @@ Antigravity 的原生 Hook 没有单独的 `PermissionRequest` 事件，因此
 `Plugins/serein-bar/scripts/report_status.py` 会在 `PreToolUse` 期间派生出
 一个轻量、脱离父进程、只读的监听器。它每 `0.25 s` 轮询一次当前会话的 SQLite 数据库
 （`steps.status == 9`），并在 `PostToolUse` / `Stop` 时立刻取消，从而通过 HTTP 上报
-`waitingApproval`。因此 macOS 端的 `SereinBar` 应用始终保持 100% 的纯 Hook 接收方定位。
+`waitingApproval`。因此 macOS 端的 `SereinBar` 应用本身始终保持纯事件驱动接收方定位，不做任何后台轮询。
 
 应用的 **设置 → Hook / 插件导入** 卡片可一键导入全部 11 个目标，并在 *手动复制 / 测试命令*
 中提供可复制的 Claude Code / Codex 片段与测试用 `curl` 命令。
@@ -227,7 +345,8 @@ Antigravity 的原生 Hook 没有单独的 `PermissionRequest` 事件，因此
 
 ### Hook 服务端 API
 
-服务端只监听 `127.0.0.1:47321`。
+服务端只监听 `127.0.0.1:47321`，提供 `/health`、`/event` 以及
+[转发调度 HTTP API](#转发调度-http-api) 中列出的 `/dispatch/*` 路由。
 
 ```bash
 curl -s http://127.0.0.1:47321/health
@@ -246,8 +365,10 @@ curl -s -X POST http://127.0.0.1:47321/event \
 `hermes`、`rex`、`magpie`）、`state`（`waitingApproval`、`delegating`、`toolCalling`、
 `running`、`error`、`idle`；诸如 `permission_prompt`、`preToolUse`、`agentStop`、
 `errorOccurred`、`sessionEnd`、`start`、`stop` 等 Hook 变体名称会被自动映射）、
-可选的 `projectPath`、`toolName`、`detail`、`sessionId`、`timestamp`，以及委派标记
-`parentAgent` / `parentSessionId`。未知路由返回 404，格式错误的请求体返回 400。
+可选的 `projectPath`、`toolName`、`detail`、`sessionId`、`timestamp`、任务标题字段
+（`sessionTitle` / `session_title` / `taskTitle` / `conversationTitle` / `threadName` /
+`title`，以及 `sessionTitleFallback`），以及委派标记 `parentAgent` /
+`parentSessionId` / `parentSessionTitle`。未知路由返回 404，格式错误的请求体返回 400。
 
 ### 父级标记委派
 
@@ -258,14 +379,11 @@ curl -s -X POST http://127.0.0.1:47321/event \
 SEREIN_PARENT_AGENT=antigravity SEREIN_PARENT_SESSION="$conversation_id" codex exec "Review the changes"
 ```
 
-这样子进程会被上报为父代理的子代理，而不会占用独立槽位。
-
-## Magpie 状态
-
-Magpie 是可选且被动的 —— 无需在 SereinBar 内做任何配置。实时模式下只读取轻量元数据：
-网关可达性（`127.0.0.1:3425`）、来自 `GET /v1/magpie/usage?period=today` 的今日 token 总数，
-以及来自 `~/.config/magpie/quotas.json` 的配额数据（用于低配额告警横幅）。
-若网关不可用，token 总数默认为零。
+这样子进程会被上报为父代理的子代理，而不会占用独立槽位。从宿主代理 shell 启动的子进程还会
+通过宿主环境变量（`ANTIGRAVITY_CONVERSATION_ID`、`CODEX_THREAD_ID`、`CLAUDE_SESSION_ID`、
+`OPENCODE_SESSION_ID`）以及各 Agent 的原生子代理数据库（Antigravity 的
+`conversation_summaries.db` / 第 0 步 protobuf 元数据，Codex 的 `state_*.sqlite`）被自动关联，
+因此 `↳ N ▾` 子树无需手动打标即可成形。
 
 ## 多智能体协作分工
 

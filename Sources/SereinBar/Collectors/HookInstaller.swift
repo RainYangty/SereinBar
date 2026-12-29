@@ -60,6 +60,39 @@ public enum HookTarget: String, CaseIterable, Identifiable, Sendable, Hashable {
     }
 }
 
+public enum MCPDispatchTarget: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case antigravity, claudeCode, codex, opencode, geminiCLI, cursor, windsurf, copilot, qwenCode, droid
+
+    public var id: String { rawValue }
+    public var hookTarget: HookTarget { HookTarget(rawValue: rawValue)! }
+    public var displayName: String { hookTarget.displayName }
+    public var agentKind: AgentKind { hookTarget.agentKind }
+
+    fileprivate var relativePath: String {
+        switch self {
+        case .antigravity: return ".gemini/config/plugins/serein-bar/mcp_config.json"
+        case .claudeCode: return ".claude.json"
+        case .codex: return ".codex/config.toml"
+        case .opencode: return ".config/opencode/opencode.json"
+        case .geminiCLI: return ".gemini/settings.json"
+        case .cursor: return ".cursor/mcp.json"
+        case .windsurf: return ".codeium/windsurf/mcp_config.json"
+        case .copilot: return ".copilot/mcp-config.json"
+        case .qwenCode: return ".qwen/settings.json"
+        case .droid: return ".factory/mcp.json"
+        }
+    }
+
+    fileprivate var serverKey: String { self == .opencode ? "mcp" : "mcpServers" }
+}
+
+public struct MCPTargetStatus: Equatable, Sendable {
+    public let target: MCPDispatchTarget
+    public let installed: Bool
+    public let configPath: String
+    public let detected: Bool
+}
+
 public struct HookTargetStatus: Equatable, Sendable {
     public let target: HookTarget
     public let installed: Bool
@@ -182,7 +215,7 @@ public enum HookInstaller {
         let systemPaths = [
             "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"
         ]
-        let userPaths = [".local/bin", ".bun/bin", ".npm-global/bin"].map {
+        let userPaths = [".local/bin", ".bun/bin", ".npm-global/bin", ".opencode/bin"].map {
             homeDirectory.appendingPathComponent($0, isDirectory: true).path
         }
         var seen = Set<String>()
@@ -692,20 +725,51 @@ public enum HookInstaller {
           }
         }
 
-        export const SereinBarPlugin = async ({ directory, worktree } = {}) => {
+        export const SereinBarPlugin = async ({ client, directory, worktree } = {}) => {
           const projectPath = (worktree && worktree !== "/" ? worktree : directory) || undefined;
+          const sessionTitles = new Map();
+          const pendingTitleFetches = new Set();
+          const rememberTitle = (id, title) => {
+            if (!id || typeof title !== "string" || !title.trim()) return;
+            sessionTitles.delete(id);
+            sessionTitles.set(id, title.trim());
+            if (sessionTitles.size > 200) sessionTitles.delete(sessionTitles.keys().next().value);
+          };
+          const titleFor = (sessionId) => {
+            if (!sessionId || sessionTitles.has(sessionId) || pendingTitleFetches.has(sessionId)) {
+              return sessionTitles.get(sessionId);
+            }
+            pendingTitleFetches.add(sessionId);
+            Promise.resolve()
+              .then(() => client?.session?.get?.({ path: { id: sessionId } }))
+              .then(result => {
+                if (!sessionTitles.has(sessionId)) rememberTitle(sessionId, (result?.data ?? result)?.title);
+              })
+              .catch(() => {})
+              .finally(() => pendingTitleFetches.delete(sessionId));
+          };
 
-          const report = (state, extra = {}) => postSereinBarEvent({
+          const payload = (state, extra = {}) => ({
             state,
             projectPath,
             ...extra,
+            sessionTitle: titleFor(extra.sessionId),
           });
+          const report = (state, extra) => postSereinBarEvent(payload(state, extra));
+          const reportAsync = (state, extra) => {
+            void postSereinBarEvent(payload(state, extra));
+          };
 
           return {
             event: async ({ event } = {}) => {
               const properties = (event && event.properties) || {};
               const type = event && event.type;
               const sessionId = properties.sessionID || properties.sessionId || properties.id;
+              if (type === "session.created" || type === "session.updated") {
+                const info = properties.info || {};
+                rememberTitle(info.id || sessionId, info.title);
+                return;
+              }
               if (type === "session.status") {
                 const status = properties.status || {};
                 const statusType = typeof status === "string" ? status : status.type;
@@ -744,9 +808,7 @@ public enum HookInstaller {
             "tool.execute.before": async (input = {}) => {
               const toolName = input.tool || input.toolName || undefined;
               const delegated = toolName === "task" || toolName === "agent";
-              void postSereinBarEvent({
-                state: delegated ? "delegating" : "tool_calling",
-                projectPath,
+              reportAsync(delegated ? "delegating" : "tool_calling", {
                 toolName,
                 sessionId: input.sessionID || input.sessionId,
                 detail: delegated
@@ -755,18 +817,14 @@ public enum HookInstaller {
               });
             },
             "tool.execute.after": async (input = {}) => {
-              void postSereinBarEvent({
-                state: "running",
-                projectPath,
+              reportAsync("running", {
                 toolName: input.tool || input.toolName || undefined,
                 sessionId: input.sessionID || input.sessionId,
                 detail: "分析工具结果",
               });
             },
             "permission.ask": async (input = {}) => {
-              void postSereinBarEvent({
-                state: "waiting_approval",
-                projectPath,
+              reportAsync("waiting_approval", {
                 toolName: input.permission || input.tool || input.type || undefined,
                 sessionId: input.sessionID || input.sessionId,
                 detail: "等待你的批准",
@@ -865,6 +923,238 @@ public enum HookInstaller {
         }
     }
 
+    public static func dispatchCLIURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        homeDirectory.appendingPathComponent(".local/bin/serein-dispatch")
+    }
+
+    public static func sharedDispatchScriptURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        homeDirectory.appendingPathComponent(".config/serein-bar/serein_dispatch.py")
+    }
+
+    public static func sharedMCPScriptURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        homeDirectory.appendingPathComponent(".config/serein-bar/serein_mcp.py")
+    }
+
+    public static func isDispatchCLIInstalled(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        [dispatchCLIURL(homeDirectory: homeDirectory), sharedDispatchScriptURL(homeDirectory: homeDirectory),
+         sharedMCPScriptURL(homeDirectory: homeDirectory)].allSatisfy { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    public static func installDispatchTools(
+        port: UInt16 = defaultPort, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        pluginSourceDirectory: URL? = nil, executableSearchPaths: [String]? = nil
+    ) throws {
+        guard let source = pluginSourceDirectory ?? defaultPluginSourceDirectory() else {
+            throw HookInstallerError.pluginSourceNotFound
+        }
+        let script = sharedDispatchScriptURL(homeDirectory: homeDirectory)
+        try installSharedScripts(source: source, homeDirectory: homeDirectory)
+        func quote(_ path: String) -> String { "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let python = resolvedPythonPath(executableSearchPaths: executableSearchPaths)
+        let wrapper = "#!/bin/sh\nexec \(quote(python)) \(quote(script.path)) --port \(port) \"$@\"\n"
+        try writeFile(Data(wrapper.utf8), to: dispatchCLIURL(homeDirectory: homeDirectory), permissions: 0o755)
+        let config = homeDirectory.appendingPathComponent(".gemini/config")
+        let skill = "skills/serein-dispatch/SKILL.md"
+        if FileManager.default.fileExists(atPath: config.path),
+           FileManager.default.fileExists(atPath: source.appendingPathComponent(skill).path) {
+            try copyFile(from: source.appendingPathComponent(skill), to: config.appendingPathComponent(skill))
+        }
+    }
+
+    private static let serverID = "serein-bar-dispatch"
+
+    private static func mcpArguments(homeDirectory: URL, port: UInt16) -> [String] {
+        [sharedMCPScriptURL(homeDirectory: homeDirectory).path] + (port == defaultPort ? [] : ["--port", String(port)])
+    }
+
+    private static func installSharedScripts(source: URL, homeDirectory: URL) throws {
+        for script in [sharedDispatchScriptURL(homeDirectory: homeDirectory), sharedMCPScriptURL(homeDirectory: homeDirectory)] {
+            let file = source.appendingPathComponent("scripts/" + script.lastPathComponent)
+            guard FileManager.default.fileExists(atPath: file.path) else { throw HookInstallerError.pluginSourceNotFound }
+            try copyFile(from: file, to: script, executable: true)
+        }
+    }
+
+    public static func detectedMCPTargets(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory, executableSearchPaths: [String]? = nil
+    ) -> [MCPDispatchTarget] {
+        MCPDispatchTarget.allCases.filter {
+            isDetected(target: $0.hookTarget, homeDirectory: homeDirectory,
+                       applicationsDirectory: applicationsDirectory, executableSearchPaths: executableSearchPaths)
+        }
+    }
+
+    public static func allMCPStatuses(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory, executableSearchPaths: [String]? = nil
+    ) -> [MCPDispatchTarget: MCPTargetStatus] {
+        Dictionary(uniqueKeysWithValues: MCPDispatchTarget.allCases.map {
+            ($0, mcpStatus(for: $0, homeDirectory: homeDirectory, applicationsDirectory: applicationsDirectory,
+                           executableSearchPaths: executableSearchPaths))
+        })
+    }
+
+    public static func mcpStatus(
+        for target: MCPDispatchTarget, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory, executableSearchPaths: [String]? = nil
+    ) -> MCPTargetStatus {
+        let url = homeDirectory.appendingPathComponent(target.relativePath)
+        let detected = isDetected(target: target.hookTarget, homeDirectory: homeDirectory,
+                                  applicationsDirectory: applicationsDirectory, executableSearchPaths: executableSearchPaths)
+        let script = target == .antigravity ? url.deletingLastPathComponent().appendingPathComponent("scripts/serein_mcp.py")
+                                             : sharedMCPScriptURL(homeDirectory: homeDirectory)
+        var installed = false
+        if FileManager.default.fileExists(atPath: script.path) {
+            if target == .codex, let text = try? String(contentsOf: url, encoding: .utf8) {
+                installed = scanCodex(text).installed
+            } else if let servers = jsonObject(at: url)?[target.serverKey] as? [String: Any],
+                      let entry = servers[serverID] as? [String: Any] {
+                let arguments = entry[target == .opencode ? "command" : "args"] as? [String]
+                installed = target == .antigravity || arguments?.contains(where: { $0.hasSuffix("serein_mcp.py") }) == true
+            }
+        }
+        return MCPTargetStatus(target: target, installed: installed, configPath: url.path, detected: detected)
+    }
+
+    public static func installAllMCP(
+        port: UInt16 = defaultPort, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        applicationsDirectory: URL = defaultApplicationsDirectory, executableSearchPaths: [String]? = nil,
+        pluginSourceDirectory: URL? = nil
+    ) throws {
+        for target in detectedMCPTargets(homeDirectory: homeDirectory, applicationsDirectory: applicationsDirectory,
+                                         executableSearchPaths: executableSearchPaths) {
+            try installMCP(target: target, port: port, homeDirectory: homeDirectory,
+                           pluginSourceDirectory: pluginSourceDirectory, executableSearchPaths: executableSearchPaths)
+        }
+    }
+
+    public static func installMCP(
+        target: MCPDispatchTarget, port: UInt16 = defaultPort,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        pluginSourceDirectory: URL? = nil, executableSearchPaths: [String]? = nil
+    ) throws {
+        guard let source = pluginSourceDirectory ?? defaultPluginSourceDirectory() else {
+            throw HookInstallerError.pluginSourceNotFound
+        }
+        if target == .antigravity {
+            let destination = antigravityPluginDirectory(homeDirectory: homeDirectory)
+            for path in ["scripts/serein_mcp.py", "scripts/serein_dispatch.py", "mcp_config.json"] {
+                guard FileManager.default.fileExists(atPath: source.appendingPathComponent(path).path) else {
+                    throw HookInstallerError.pluginSourceNotFound
+                }
+            }
+            if requiredPluginFiles.allSatisfy({ FileManager.default.fileExists(atPath: destination.appendingPathComponent($0).path) }) {
+                try copyAntigravityMCP(source: source, destination: destination, port: port)
+            } else {
+                try installAntigravity(source: source, homeDirectory: homeDirectory, port: port)
+            }
+            return
+        }
+        try installSharedScripts(source: source, homeDirectory: homeDirectory)
+        let url = homeDirectory.appendingPathComponent(target.relativePath)
+        let python = resolvedPythonPath(executableSearchPaths: executableSearchPaths)
+        let args = mcpArguments(homeDirectory: homeDirectory, port: port)
+        var entry: [String: Any] = ["command": python, "args": args]
+        switch target {
+        case .codex:
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let command = String(decoding: try encoder.encode(python), as: UTF8.self)
+            let arguments = String(decoding: try encoder.encode(args), as: UTF8.self)
+            try updateCodex(url, block: """
+            # BEGIN serein-bar-dispatch
+            [mcp_servers.serein-bar-dispatch]
+            command = \(command)
+            args = \(arguments)
+            # END serein-bar-dispatch
+            """)
+            return
+        case .claudeCode, .droid: entry["type"] = "stdio"
+        case .copilot:
+            entry["type"] = "local"
+            entry["tools"] = ["*"]
+        case .opencode: entry = ["type": "local", "command": [python] + args, "enabled": true]
+        default: break
+        }
+        try updateMCPJSON(url, key: target.serverKey, entry: entry)
+    }
+
+    public static func uninstallMCP(
+        target: MCPDispatchTarget, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let url = homeDirectory.appendingPathComponent(target.relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        switch target {
+        case .antigravity: try FileManager.default.removeItem(at: url)
+        case .codex: try updateCodex(url, block: nil)
+        default: try updateMCPJSON(url, key: target.serverKey, entry: nil)
+        }
+    }
+
+    private static func updateMCPJSON(_ url: URL, key: String, entry: [String: Any]?) throws {
+        var root: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            root = try parseJSONObject(Data(contentsOf: url), path: url.path)
+        }
+        guard var servers = (root[key] ?? [String: Any]()) as? [String: Any] else {
+            throw HookInstallerError.invalidJSON("\(url.path) — \(key)")
+        }
+        guard entry != nil || servers[serverID] != nil else { return }
+        servers[serverID] = entry
+        root[key] = servers
+        try writeJSONObject(root, to: url, permissions: existingPermissions(of: url, fileManager: .default) ?? 0o600)
+    }
+
+    private static func scanCodex(_ text: String) -> (remaining: [String], installed: Bool) {
+        var remaining: [String] = []
+        var installed = false
+        var managed = false
+        var mainTable = false
+        let table = #"^\[\s*mcp_servers\s*\.\s*(?:serein-bar-dispatch|"serein-bar-dispatch"|'serein-bar-dispatch')\s*"#
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "# BEGIN serein-bar-dispatch" || trimmed == "# END serein-bar-dispatch" {
+                managed = trimmed.hasPrefix("# BEGIN")
+                mainTable = false
+                continue
+            }
+            if trimmed.range(of: #"^\[\[?\s*[\w"'-][^\]]*\]\]?\s*(?:#.*)?$"#, options: .regularExpression) != nil {
+                mainTable = trimmed.range(of: table + #"\]"#, options: .regularExpression) != nil
+                managed = mainTable || trimmed.range(of: table + #"\."#, options: .regularExpression) != nil
+            }
+            if mainTable && !trimmed.hasPrefix("#") && trimmed.contains("serein_mcp.py") { installed = true }
+            if !managed || trimmed.hasPrefix("#") { remaining.append(line) }
+        }
+        return (remaining, installed)
+    }
+
+    private static func updateCodex(_ url: URL, block: String?) throws {
+        let original = FileManager.default.fileExists(atPath: url.path) ? try String(contentsOf: url, encoding: .utf8) : ""
+        var lines = scanCodex(original).remaining
+        while lines.last?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true { lines.removeLast() }
+        if let block {
+            if !lines.isEmpty { lines.append("") }
+            lines.append(block)
+        }
+        let result = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+        guard result != original else { return }
+        try writeFile(Data(result.utf8), to: url, permissions: existingPermissions(of: url, fileManager: .default) ?? 0o600)
+    }
+
+    public static func mcpConfigSnippet(
+        port: UInt16 = defaultPort, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        executableSearchPaths: [String]? = nil
+    ) -> String {
+        let server: [String: Any] = [
+            "command": resolvedPythonPath(executableSearchPaths: executableSearchPaths),
+            "args": mcpArguments(homeDirectory: homeDirectory, port: port)
+        ]
+        let config = ["mcpServers": ["serein-bar-dispatch": server]]
+        guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private static func installAntigravity(
         source: URL,
         homeDirectory: URL,
@@ -872,13 +1162,7 @@ public enum HookInstaller {
     ) throws {
         let fileManager = FileManager.default
         let destination = antigravityPluginDirectory(homeDirectory: homeDirectory)
-        let required = [
-            "plugin.json",
-            "hooks.json",
-            "assets/logo.svg",
-            "scripts/report_status.py"
-        ]
-        for relativePath in required {
+        for relativePath in requiredPluginFiles {
             let sourceFile = source.appendingPathComponent(relativePath)
             guard fileManager.fileExists(atPath: sourceFile.path) else {
                 throw HookInstallerError.pluginSourceNotFound
@@ -903,6 +1187,32 @@ public enum HookInstaller {
             to: destination.appendingPathComponent("scripts/report_status.py"),
             executable: true
         )
+        try copyAntigravityMCP(source: source, destination: destination, port: port)
+    }
+
+    private static let requiredPluginFiles = ["plugin.json", "hooks.json", "assets/logo.svg", "scripts/report_status.py"]
+
+    private static func copyAntigravityMCP(source: URL, destination: URL, port: UInt16) throws {
+        for path in ["scripts/serein_dispatch.py", "scripts/serein_mcp.py", "skills/serein-dispatch/SKILL.md", "mcp_config.json"] {
+            let file = source.appendingPathComponent(path)
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            let target = destination.appendingPathComponent(path)
+            if path == "mcp_config.json", port != defaultPort,
+               var config = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any],
+               var servers = config["mcpServers"] as? [String: [String: Any]],
+               var args = servers["serein-bar-dispatch"]?["args"] as? [String] {
+                if let index = args.firstIndex(of: "--port"), index + 1 < args.count {
+                    args[index + 1] = String(port)
+                } else {
+                    args += ["--port", String(port)]
+                }
+                servers["serein-bar-dispatch"]?["args"] = args
+                config["mcpServers"] = servers
+                try writeFile(JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .withoutEscapingSlashes]), to: target)
+            } else {
+                try copyFile(from: file, to: target, executable: path.hasPrefix("scripts/"))
+            }
+        }
     }
 
     private static func installHooksJSON(from source: URL, to destination: URL, port: UInt16) throws {
